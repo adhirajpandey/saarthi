@@ -153,6 +153,24 @@ def test_build_db_map_uses_settings_values() -> None:
     assert db_map["trackcrow"]["filename"] == "trackcrow-custom"
     assert db_map["smashdiary"]["s3_prefix"] == "db/smashdiary"
     assert db_map["smashdiary"]["filename"] == "smashdiary-custom"
+    assert db_map["vidwiz"]["extensions"] == ("pg_trgm",)
+    assert db_map["trackcrow"]["extensions"] == ()
+    assert db_map["smashdiary"]["extensions"] == ()
+
+
+def test_run_pg_dump_includes_named_extensions(monkeypatch, tmp_path: Path) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        "scripts.backup_dbs.main.subprocess.run",
+        lambda command, *, check: commands.append(command),
+    )
+
+    run_pg_dump(tmp_path / "backup.sql", "postgresql://db/app", ("pg_trgm",))
+    run_pg_dump(tmp_path / "plain.sql", "postgresql://db/app")
+
+    assert "--schema=public" in commands[0]
+    assert "--extension=pg_trgm" in commands[0]
+    assert not any(arg.startswith("--extension") for arg in commands[1])
 
 
 def test_cloudflare_zones_main_prints_json(monkeypatch, runtime_config) -> None:
@@ -536,6 +554,7 @@ def test_backup_dbs_main_exit_code_and_notification_title(monkeypatch) -> None:
                 "filename": "vidwiz-custom",
                 "s3_bucket": "my-bucket",
                 "s3_prefix": "db/vidwiz",
+                "extensions": (),
             }
         },
     )

@@ -21,6 +21,9 @@ class DbBackupTarget(TypedDict):
     filename: str
     s3_bucket: str
     s3_prefix: str
+    # Extensions the schema depends on. A public-schema dump leaves them out
+    # unless named, and the dump would then fail to restore.
+    extensions: tuple[str, ...]
 
 
 def build_db_map(settings: BackupDbSettings) -> dict[str, DbBackupTarget]:
@@ -30,27 +33,32 @@ def build_db_map(settings: BackupDbSettings) -> dict[str, DbBackupTarget]:
             "filename": settings.vidwiz_dump_filename,
             "s3_bucket": settings.backup_bucket,
             "s3_prefix": settings.vidwiz_s3_prefix,
+            # Trigram indexes back VidWiz's fuzzy search.
+            "extensions": ("pg_trgm",),
         },
         "trackcrow": {
             "url": settings.trackcrow_db_url,
             "filename": settings.trackcrow_dump_filename,
             "s3_bucket": settings.backup_bucket,
             "s3_prefix": settings.trackcrow_s3_prefix,
+            "extensions": (),
         },
         "smashdiary": {
             "url": settings.smashdiary_db_url,
             "filename": settings.smashdiary_dump_filename,
             "s3_bucket": settings.backup_bucket,
             "s3_prefix": settings.smashdiary_s3_prefix,
+            "extensions": (),
         },
     }
 
 
-def run_pg_dump(out_file: Path, db_url: str) -> None:
+def run_pg_dump(out_file: Path, db_url: str, extensions: tuple[str, ...] = ()) -> None:
     cmd = [
         "pg_dump",
         f"--dbname={db_url}",
         "--schema=public",
+        *(f"--extension={extension}" for extension in extensions),
         "--no-owner",
         "--no-privileges",
         f"--file={out_file}",
@@ -147,7 +155,7 @@ def main() -> int:
                 dump_path = Path(f"{db_conf['filename']}.sql")
                 created_files.append(dump_path)
                 try:
-                    run_pg_dump(dump_path, db_conf["url"])
+                    run_pg_dump(dump_path, db_conf["url"], db_conf["extensions"])
                     output_lines.append("Running pg_dump command...")
 
                     sanity_check(dump_path)

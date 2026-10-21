@@ -106,6 +106,8 @@ Expected output:
 Remarks:
 
 - If one DB fails, script continues processing remaining targets, then returns failure overall.
+- Dumps cover the `public` schema plus any extensions a target lists. VidWiz lists
+  `pg_trgm`, whose trigram indexes would otherwise make its dump fail to restore.
 - `pg_dump` failures report only the process exit code. Database connection
   URLs and subprocess arguments are excluded from logs and notifications.
 - Top-level failures also attempt notification dispatch when settings are available.
