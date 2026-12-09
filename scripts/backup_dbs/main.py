@@ -33,8 +33,9 @@ def build_db_map(settings: BackupDbSettings) -> dict[str, DbBackupTarget]:
             "filename": settings.vidwiz_dump_filename,
             "s3_bucket": settings.backup_bucket,
             "s3_prefix": settings.vidwiz_s3_prefix,
-            # Trigram indexes back VidWiz's fuzzy search.
-            "extensions": ("pg_trgm",),
+            # Trigram indexes back VidWiz's fuzzy search, and vector columns
+            # store its embeddings.
+            "extensions": ("pg_trgm", "vector"),
         },
         "trackcrow": {
             "url": settings.trackcrow_db_url,

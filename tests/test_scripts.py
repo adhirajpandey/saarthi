@@ -153,7 +153,7 @@ def test_build_db_map_uses_settings_values() -> None:
     assert db_map["trackcrow"]["filename"] == "trackcrow-custom"
     assert db_map["smashdiary"]["s3_prefix"] == "db/smashdiary"
     assert db_map["smashdiary"]["filename"] == "smashdiary-custom"
-    assert db_map["vidwiz"]["extensions"] == ("pg_trgm",)
+    assert db_map["vidwiz"]["extensions"] == ("pg_trgm", "vector")
     assert db_map["trackcrow"]["extensions"] == ()
     assert db_map["smashdiary"]["extensions"] == ()
 
