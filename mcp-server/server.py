@@ -30,7 +30,13 @@ from shared.settings import (  # noqa: E402
 )
 from app.services.trackcrow_transactions import search_trackcrow_transactions  # noqa: E402
 from app.services.cloudflare import get_dns_record, list_dns_records, list_zones  # noqa: E402
-from app.services.google_tasks import get_task, list_tasklists, list_tasks  # noqa: E402
+from app.services.google_tasks import (  # noqa: E402
+    create_task,
+    delete_task,
+    get_task,
+    list_tasklists,
+    list_tasks,
+)
 from app.services.notion import (  # noqa: E402
     create_greenhouse_experiment as create_notion_greenhouse_experiment,
     create_work_item as create_notion_work_item,
@@ -393,6 +399,85 @@ def get_google_task_tool(
 ) -> dict[str, object]:
     """Get one Google task from a selected task list."""
     return get_personal_google_task(
+        task_id=task_id,
+        tasklist_id=tasklist_id,
+        tasklist_title=tasklist_title,
+    )
+
+
+def create_personal_google_task(
+    title: str,
+    notes: str | None = None,
+    due: str | None = None,
+    tasklist_id: str | None = None,
+    tasklist_title: str | None = None,
+    skip_if_exists: bool = True,
+) -> dict[str, object]:
+    """Create one Google task, or return a matching open task."""
+    settings = get_google_tasks_settings()
+    setup_logging(settings.logging_settings())
+    return create_task(
+        settings=settings,
+        title=title,
+        notes=notes,
+        due=due,
+        tasklist_id=tasklist_id,
+        tasklist_title=tasklist_title,
+        skip_if_exists=skip_if_exists,
+    )
+
+
+@mcp.tool(name="create_google_task")
+def create_google_task_tool(
+    title: str,
+    notes: str | None = None,
+    due: str | None = None,
+    tasklist_id: str | None = None,
+    tasklist_title: str | None = None,
+    skip_if_exists: bool = True,
+) -> dict[str, object]:
+    """Create one Google task. `due` is YYYY-MM-DD; with no list given, the default list is used.
+
+    With `skip_if_exists`, an open task in that list with the same title, ignoring case and
+    surrounding spaces, is returned with `created` false instead of adding a duplicate.
+    """
+    return create_personal_google_task(
+        title=title,
+        notes=notes,
+        due=due,
+        tasklist_id=tasklist_id,
+        tasklist_title=tasklist_title,
+        skip_if_exists=skip_if_exists,
+    )
+
+
+def delete_personal_google_task(
+    task_id: str,
+    tasklist_id: str | None = None,
+    tasklist_title: str | None = None,
+) -> dict[str, object]:
+    """Delete one Google task."""
+    settings = get_google_tasks_settings()
+    setup_logging(settings.logging_settings())
+    return delete_task(
+        settings=settings,
+        task_id=task_id,
+        tasklist_id=tasklist_id,
+        tasklist_title=tasklist_title,
+    )
+
+
+@mcp.tool(name="delete_google_task")
+def delete_google_task_tool(
+    task_id: str,
+    tasklist_id: str | None = None,
+    tasklist_title: str | None = None,
+) -> dict[str, object]:
+    """Delete one Google task. With no list given, the default list is used.
+
+    A task that is already deleted counts as success.
+    """
+    return delete_personal_google_task(
         task_id=task_id,
         tasklist_id=tasklist_id,
         tasklist_title=tasklist_title,
