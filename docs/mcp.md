@@ -586,9 +586,10 @@ Remarks:
 - At most one of `tasklist_id` or `tasklist_title` may be provided. With
   neither, the task goes to the default list (`@default`).
 - `skip_if_exists` defaults to `true`. Saarthi then pages through the list's
-  open tasks and, when one has the same title ignoring case and surrounding
-  spaces, returns it with `created: false` and creates nothing. Completed
-  tasks do not count as matches.
+  open tasks, including tasks assigned from Docs or Chat, and, when one has
+  the same title ignoring case and surrounding spaces, returns it with
+  `created: false` and creates nothing. Completed tasks do not count as
+  matches.
 - `task` has the same shape as in `get_google_task`.
 
 ### `delete_google_task`
@@ -624,7 +625,9 @@ Remarks:
 - At most one of `tasklist_id` or `tasklist_title` may be provided. With
   neither, the default list (`@default`) is used.
 - A task that is already deleted, or that Google reports as not found or
-  gone, counts as success.
+  gone, counts as success. Google also answers "not found" for a wrong list,
+  so Saarthi then checks that the list exists and returns an error when it
+  doesn't.
 
 ### `get_notion_database_schema`
 
@@ -1290,8 +1293,9 @@ Remarks:
   `https://www.googleapis.com/auth/tasks` scope. Tokens minted before
   `create_google_task` and `delete_google_task` were added hold only
   `tasks.readonly`. They still serve the read tools, but the write tools
-  reject them with a message to rerun `google-tasks-auth`. Rerun it once to
-  replace such a token.
+  reject them with a message to rerun `google-tasks-auth`. A token file that
+  doesn't record its scopes is treated the same way. Rerun it once to replace
+  such a token.
 - `NOTION_API_KEY` must belong to a Notion integration with read/write access
   to the configured `work_items` and `greenhouse_experiments` databases, and
   read access to any databases used by read-only tools.

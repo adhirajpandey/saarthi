@@ -254,9 +254,11 @@ def _load_credentials(settings: GoogleTasksSettings, *, require_write: bool = Fa
     token_info.setdefault("token_uri", TOKEN_URI)
 
     # Load with the scopes the token was minted for, so a refresh never asks
-    # for more than it holds and a read-only token can still serve reads.
-    scopes = _token_scopes(token_info) or list(SCOPES)
-    if require_write and TASKS_SCOPE not in scopes:
+    # for more than it holds and a read-only token can still serve reads. A
+    # token that doesn't record its scopes keeps serving reads, but writes
+    # need a token known to hold the tasks scope.
+    scopes = _token_scopes(token_info)
+    if require_write and (scopes is None or TASKS_SCOPE not in scopes):
         raise GoogleTasksApiError(REAUTHORIZE_FOR_WRITES_MESSAGE)
 
     try:
@@ -619,6 +621,7 @@ def _find_open_task_by_title(service: Any, *, tasklist_id: str, title: str) -> M
             "showCompleted": False,
             "showHidden": False,
             "showDeleted": False,
+            "showAssigned": True,
         }
         if page_token:
             params["pageToken"] = page_token
@@ -703,6 +706,22 @@ def create_task(
     }
 
 
+def _ensure_tasklist_exists(service: Any, tasklist_id: str) -> None:
+    """Raise when a task list is missing.
+
+    Google answers 404 for a wrong list as well as for a deleted task, so a
+    404 on delete counts as already deleted only when the list exists.
+    """
+    if tasklist_id == DEFAULT_TASKLIST_ID:
+        return
+    try:
+        service.tasklists().get(tasklist=tasklist_id).execute()
+    except Exception as exc:
+        if _http_status(exc) in {404, 410}:
+            raise GoogleTasksApiError(f"Task list not found: {tasklist_id}") from exc
+        raise
+
+
 def delete_task(
     *,
     settings: GoogleTasksSettings,
@@ -730,14 +749,18 @@ def delete_task(
             tasklist_id=request.tasklist_id or (None if request.tasklist_title else DEFAULT_TASKLIST_ID),
             tasklist_title=request.tasklist_title,
         )
-        service.tasks().delete(tasklist=resolved_tasklist_id, task=request.task_id).execute()
+        try:
+            service.tasks().delete(tasklist=resolved_tasklist_id, task=request.task_id).execute()
+        except Exception as exc:
+            if _is_insufficient_scope_error(exc) or _http_status(exc) not in {404, 410}:
+                raise
+            _ensure_tasklist_exists(service, resolved_tasklist_id)
     except GoogleTasksApiError:
         raise
     except Exception as exc:
         if _is_insufficient_scope_error(exc):
             raise GoogleTasksApiError(REAUTHORIZE_FOR_WRITES_MESSAGE) from exc
-        if _http_status(exc) not in {404, 410}:
-            raise GoogleTasksApiError(str(exc)) from exc
+        raise GoogleTasksApiError(str(exc)) from exc
     finally:
         if "service" in locals():
             _close_service(service)

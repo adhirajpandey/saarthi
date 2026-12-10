@@ -13,6 +13,7 @@ from app.services.google_tasks.client import (
     TASKS_SCOPE,
     GoogleTasksApiError,
     _load_credentials,
+    _normalize_task,
     _run_headless_oauth_flow,
     create_task,
     delete_task,
@@ -40,6 +41,13 @@ class _FakeTasklistsResource:
     def list(self, **kwargs):
         self.calls.append(kwargs)
         return _FakeExecute({"items": self.items, "nextPageToken": "next-token"})
+
+    def get(self, **kwargs):
+        self.calls.append(kwargs)
+        for item in self.items:
+            if item.get("id") == kwargs.get("tasklist"):
+                return _FakeExecute(item)
+        raise _http_error(404, "Not Found", "notFound")
 
 
 class _FakeTasksResource:
@@ -416,14 +424,24 @@ def test_load_credentials_accepts_tasks_scope_for_writes(runtime_config) -> None
     assert credentials.scopes == [TASKS_SCOPE]
 
 
-def test_load_credentials_defaults_to_tasks_scope_when_token_lists_none(runtime_config) -> None:
+def test_load_credentials_keeps_reads_for_token_without_scopes(runtime_config) -> None:
     runtime_config()
     settings = get_google_tasks_settings()
     _write_token(settings.token_path())
 
-    credentials = _load_credentials(settings, require_write=True)
+    credentials = _load_credentials(settings)
 
-    assert credentials.scopes == [TASKS_SCOPE]
+    # No scopes are claimed, so a refresh asks only for what was granted.
+    assert not credentials.scopes
+
+
+def test_load_credentials_rejects_token_without_scopes_for_writes(runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    _write_token(settings.token_path())
+
+    with pytest.raises(GoogleTasksApiError, match="Run `uv run google-tasks-auth` again"):
+        _load_credentials(settings, require_write=True)
 
 
 def test_load_credentials_explains_invalid_scope_refresh_failure(
@@ -558,6 +576,7 @@ def test_create_task_inserts_into_default_list_with_due_midnight_utc(
     ]
     assert tasks_resource.list_calls[0]["tasklist"] == "@default"
     assert tasks_resource.list_calls[0]["showCompleted"] is False
+    assert tasks_resource.list_calls[0]["showAssigned"] is True
     assert builds == [{"require_write": True}]
     assert service.closed is True
 
@@ -585,9 +604,8 @@ def test_create_task_returns_existing_open_task_from_a_later_page(
     assert result == {
         "success": True,
         "created": False,
-        "task": result["task"],
+        "task": _normalize_task({"id": "match", "title": " RENEW Passport ", "status": "needsAction"}),
     }
-    assert result["task"]["id"] == "match"
     assert [call.get("pageToken") for call in tasks_resource.list_calls] == [None, "1"]
     assert all(call["tasklist"] == "list-1" for call in tasks_resource.list_calls)
     assert tasks_resource.insert_calls == []
@@ -708,11 +726,24 @@ def test_delete_task_treats_missing_task_as_deleted(monkeypatch, runtime_config,
     runtime_config()
     settings = get_google_tasks_settings()
     tasks_resource = _WriteTasksResource(delete_error=_http_error(status, "Not Found", "notFound"))
-    service, _builds = _install_write_service(monkeypatch, tasks_resource)
+    service, _builds = _install_write_service(
+        monkeypatch, tasks_resource, tasklists=[{"id": "list-1", "title": "Personal"}]
+    )
 
     result = delete_task(settings=settings, task_id="task-1", tasklist_id="list-1")
 
     assert result == {"success": True, "deleted": True}
+    assert service.closed is True
+
+
+def test_delete_task_reports_missing_list(monkeypatch, runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource(delete_error=_http_error(404, "Not Found", "notFound"))
+    service, _builds = _install_write_service(monkeypatch, tasks_resource, tasklists=[])
+
+    with pytest.raises(GoogleTasksApiError, match="Task list not found: wrong-list"):
+        delete_task(settings=settings, task_id="task-1", tasklist_id="wrong-list")
     assert service.closed is True
 
 
