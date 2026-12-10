@@ -1,4 +1,4 @@
-"""Read-only Google Tasks helpers and OAuth bootstrap."""
+"""Google Tasks helpers and OAuth bootstrap."""
 
 from __future__ import annotations
 
@@ -17,8 +17,12 @@ from shared.settings import GoogleTasksSettings
 
 logger = logging.getLogger(__name__)
 
-TASKS_READONLY_SCOPE = "https://www.googleapis.com/auth/tasks.readonly"
-SCOPES = (TASKS_READONLY_SCOPE,)
+TASKS_SCOPE = "https://www.googleapis.com/auth/tasks"
+SCOPES = (TASKS_SCOPE,)
+REAUTHORIZE_FOR_WRITES_MESSAGE = (
+    "Google Tasks token does not grant write access "
+    f"({TASKS_SCOPE}). Run `uv run google-tasks-auth` again."
+)
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
 
@@ -150,15 +154,30 @@ def _write_token_file(token_path: Path, token_json: str) -> None:
     os.replace(tmp_path, token_path)
 
 
-def _load_credentials(settings: GoogleTasksSettings) -> Any:
+def _token_scopes(token_info: Mapping[str, Any]) -> list[str] | None:
+    scopes = token_info.get("scopes")
+    if isinstance(scopes, str):
+        scopes = scopes.split()
+    if not isinstance(scopes, list) or not scopes:
+        return None
+    return [scope for scope in scopes if isinstance(scope, str)]
+
+
+def _load_credentials(settings: GoogleTasksSettings, *, require_write: bool = False) -> Any:
     Request, Credentials, _InstalledAppFlow, _build = _import_google_client_dependencies()
     token_info = _read_token_info(settings)
     token_info["client_id"] = settings.google_tasks_client_id
     token_info["client_secret"] = settings.google_tasks_client_secret
     token_info.setdefault("token_uri", TOKEN_URI)
 
+    # Load with the scopes the token was minted for, so a refresh never asks
+    # for more than it holds and a read-only token can still serve reads.
+    scopes = _token_scopes(token_info) or list(SCOPES)
+    if require_write and TASKS_SCOPE not in scopes:
+        raise GoogleTasksApiError(REAUTHORIZE_FOR_WRITES_MESSAGE)
+
     try:
-        credentials = Credentials.from_authorized_user_info(token_info, scopes=list(SCOPES))
+        credentials = Credentials.from_authorized_user_info(token_info, scopes=scopes)
     except ValueError as exc:
         raise GoogleTasksApiError(
             f"Failed to load authorized user credentials from {settings.token_path()}"
@@ -173,15 +192,17 @@ def _load_credentials(settings: GoogleTasksSettings) -> Any:
         try:
             credentials.refresh(Request())
         except Exception as exc:  # pragma: no cover - exercised via wrapper tests
+            if "invalid_scope" in str(exc):
+                raise GoogleTasksApiError(REAUTHORIZE_FOR_WRITES_MESSAGE) from exc
             raise GoogleTasksApiError(f"Failed to refresh Google Tasks credentials: {exc}") from exc
         _write_token_file(settings.token_path(), credentials.to_json())
 
     return credentials
 
 
-def _build_tasks_service(settings: GoogleTasksSettings) -> Any:
+def _build_tasks_service(settings: GoogleTasksSettings, *, require_write: bool = False) -> Any:
     _Request, _Credentials, _InstalledAppFlow, build = _import_google_client_dependencies()
-    credentials = _load_credentials(settings)
+    credentials = _load_credentials(settings, require_write=require_write)
     try:
         return build("tasks", "v1", credentials=credentials, cache_discovery=False)
     except Exception as exc:

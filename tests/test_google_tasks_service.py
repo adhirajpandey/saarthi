@@ -8,7 +8,10 @@ from pathlib import Path
 import pytest
 
 from app.services.google_tasks.client import (
+    TASKS_SCOPE,
     GoogleTasksApiError,
+    _load_credentials,
+    _run_headless_oauth_flow,
     get_task,
     list_tasklists,
     list_tasks,
@@ -284,7 +287,7 @@ def test_run_oauth_bootstrap_writes_token_file_atomically(
                 "token_uri": "https://oauth2.googleapis.com/token",
                 "client_id": "test-google-client-id",
                 "client_secret": "test-google-client-secret",
-                "scopes": ["https://www.googleapis.com/auth/tasks.readonly"],
+                "scopes": ["https://www.googleapis.com/auth/tasks"],
             }
         )
     )
@@ -337,7 +340,7 @@ def test_run_oauth_bootstrap_headless_writes_token_file(
                 "token_uri": "https://oauth2.googleapis.com/token",
                 "client_id": "test-google-client-id",
                 "client_secret": "test-google-client-secret",
-                "scopes": ["https://www.googleapis.com/auth/tasks.readonly"],
+                "scopes": ["https://www.googleapis.com/auth/tasks"],
             }
         )
     )
@@ -355,3 +358,113 @@ def test_run_oauth_bootstrap_headless_writes_token_file(
 
     assert result == token_path
     assert json.loads(token_path.read_text(encoding="utf-8"))["refresh_token"] == "refresh-token"
+
+
+_READONLY_SCOPE = "https://www.googleapis.com/auth/tasks.readonly"
+
+
+@pytest.fixture(autouse=True)
+def _block_token_refresh(monkeypatch) -> None:
+    """Fail fast instead of reaching Google's token endpoint."""
+
+    def _refresh(self, _request):
+        raise AssertionError("tests must not refresh Google credentials")
+
+    monkeypatch.setattr("google.oauth2.credentials.Credentials.refresh", _refresh)
+
+
+def _write_token(path: Path, **overrides) -> None:
+    payload = {
+        "token": "access-token",
+        "refresh_token": "refresh-token",
+        "expiry": "2999-01-01T00:00:00Z",
+    }
+    payload.update(overrides)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_load_credentials_keeps_read_access_for_readonly_token(runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    _write_token(settings.token_path(), scopes=[_READONLY_SCOPE])
+
+    credentials = _load_credentials(settings)
+
+    assert credentials.scopes == [_READONLY_SCOPE]
+
+
+def test_load_credentials_rejects_readonly_token_for_writes(runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    _write_token(settings.token_path(), scopes=[_READONLY_SCOPE])
+
+    with pytest.raises(GoogleTasksApiError, match="Run `uv run google-tasks-auth` again"):
+        _load_credentials(settings, require_write=True)
+
+
+def test_load_credentials_accepts_tasks_scope_for_writes(runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    _write_token(settings.token_path(), scopes=TASKS_SCOPE)
+
+    credentials = _load_credentials(settings, require_write=True)
+
+    assert credentials.scopes == [TASKS_SCOPE]
+
+
+def test_load_credentials_defaults_to_tasks_scope_when_token_lists_none(runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    _write_token(settings.token_path())
+
+    credentials = _load_credentials(settings, require_write=True)
+
+    assert credentials.scopes == [TASKS_SCOPE]
+
+
+def test_load_credentials_explains_invalid_scope_refresh_failure(
+    monkeypatch, runtime_config
+) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    _write_token(settings.token_path(), expiry="2000-01-01T00:00:00Z")
+
+    def _refresh(self, _request):
+        raise RuntimeError("invalid_scope: Bad Request")
+
+    monkeypatch.setattr("google.oauth2.credentials.Credentials.refresh", _refresh)
+
+    with pytest.raises(GoogleTasksApiError, match="Run `uv run google-tasks-auth` again"):
+        _load_credentials(settings)
+
+
+def test_headless_oauth_flow_requests_tasks_scope(monkeypatch, runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    requested: dict[str, object] = {}
+
+    class _FakeFlow:
+        credentials = object()
+
+        @classmethod
+        def from_client_config(cls, _config, *, scopes):
+            requested["scopes"] = scopes
+            return cls()
+
+        def authorization_url(self, **_kwargs):
+            return "https://accounts.example/auth", "state"
+
+        def fetch_token(self, **_kwargs):
+            return None
+
+    monkeypatch.setattr(
+        "app.services.google_tasks.client._import_google_client_dependencies",
+        lambda: (None, None, _FakeFlow, None),
+    )
+
+    _run_headless_oauth_flow(
+        settings,
+        prompt_for_redirect=lambda _prompt: "http://127.0.0.1:1/?code=abc&state=state",
+    )
+
+    assert requested["scopes"] == [TASKS_SCOPE]
