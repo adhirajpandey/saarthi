@@ -116,6 +116,9 @@ Current tool surface:
 - `list_google_tasks(...)`: lists tasks from one Google task list.
 - `get_google_task(...)`: fetches one Google task by ID from one Google task
   list.
+- `create_google_task(...)`: creates one Google task, or returns a matching
+  open task.
+- `delete_google_task(...)`: deletes one Google task by ID.
 - `get_notion_database_schema(database_key)`: returns schema metadata for the
   configured Notion `links`, `work_items`, or `greenhouse_experiments`
   database.

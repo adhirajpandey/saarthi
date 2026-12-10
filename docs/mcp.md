@@ -530,6 +530,102 @@ Remarks:
 - Title-based task list resolution only searches the first `100` Google task
   lists returned by the API.
 
+### `create_google_task`
+
+Short description:
+Creates one Google task, or returns a matching open task instead of adding a
+duplicate.
+
+Expected input:
+
+```json
+{
+  "title": "Buy milk",
+  "notes": "2 liters",
+  "due": "2026-06-14",
+  "tasklist_id": null,
+  "tasklist_title": null,
+  "skip_if_exists": true
+}
+```
+
+Expected output:
+
+Success:
+
+```json
+{
+  "success": true,
+  "created": true,
+  "task": {
+    "id": "task-1",
+    "title": "Buy milk",
+    "status": "needsAction",
+    "notes": "2 liters",
+    "due": "2026-06-14T00:00:00.000Z",
+    "completed": null,
+    "updated": "2026-06-13T00:00:00.000Z",
+    "deleted": false,
+    "hidden": false,
+    "parent": null,
+    "position": "00000000000000000001",
+    "web_view_link": "https://tasks.google.com/task/...",
+    "self_link": "https://www.googleapis.com/tasks/v1/lists/.../tasks/task-1",
+    "links": [],
+    "assignment_info": null
+  }
+}
+```
+
+Remarks:
+
+- This tool is write-capable and needs a token with the `tasks` scope.
+- `title` is required. `notes`, `due`, and the task list selector are optional.
+- `due` is a `YYYY-MM-DD` date. Saarthi sends it as midnight UTC, such as
+  `2026-06-14T00:00:00.000Z`. Google Tasks stores only the date.
+- At most one of `tasklist_id` or `tasklist_title` may be provided. With
+  neither, the task goes to the default list (`@default`).
+- `skip_if_exists` defaults to `true`. Saarthi then pages through the list's
+  open tasks and, when one has the same title ignoring case and surrounding
+  spaces, returns it with `created: false` and creates nothing. Completed
+  tasks do not count as matches.
+- `task` has the same shape as in `get_google_task`.
+
+### `delete_google_task`
+
+Short description:
+Deletes one Google task by ID.
+
+Expected input:
+
+```json
+{
+  "task_id": "task-1",
+  "tasklist_id": null,
+  "tasklist_title": null
+}
+```
+
+Expected output:
+
+Success:
+
+```json
+{
+  "success": true,
+  "deleted": true
+}
+```
+
+Remarks:
+
+- This tool is write-capable and needs a token with the `tasks` scope.
+- `task_id` is required.
+- At most one of `tasklist_id` or `tasklist_title` may be provided. With
+  neither, the default list (`@default`) is used.
+- A task that is already deleted, or that Google reports as not found or
+  gone, counts as success.
+
 ### `get_notion_database_schema`
 
 Short description:
@@ -1190,6 +1286,12 @@ Remarks:
 - `GOOGLE_TASKS_TOKEN_PATH` must point to an authorized-user token JSON file
   created by `uv run google-tasks-auth` or
   `uv run google-tasks-auth --headless`.
+- `google-tasks-auth` requests the read-write
+  `https://www.googleapis.com/auth/tasks` scope. Tokens minted before
+  `create_google_task` and `delete_google_task` were added hold only
+  `tasks.readonly`. They still serve the read tools, but the write tools
+  reject them with a message to rerun `google-tasks-auth`. Rerun it once to
+  replace such a token.
 - `NOTION_API_KEY` must belong to a Notion integration with read/write access
   to the configured `work_items` and `greenhouse_experiments` databases, and
   read access to any databases used by read-only tools.
