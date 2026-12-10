@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httplib2
 import pytest
+from googleapiclient.errors import HttpError
 
 from app.services.google_tasks.client import (
     TASKS_SCOPE,
     GoogleTasksApiError,
     _load_credentials,
     _run_headless_oauth_flow,
+    create_task,
+    delete_task,
     get_task,
     list_tasklists,
     list_tasks,
@@ -468,3 +472,287 @@ def test_headless_oauth_flow_requests_tasks_scope(monkeypatch, runtime_config) -
     )
 
     assert requested["scopes"] == [TASKS_SCOPE]
+
+
+class _WriteTasksResource:
+    """Fake tasks resource with paged listing, insert and delete."""
+
+    def __init__(self, pages=None, delete_error: Exception | None = None, insert_error=None):
+        self.pages = pages or [[]]
+        self.delete_error = delete_error
+        self.insert_error = insert_error
+        self.list_calls: list[dict[str, object]] = []
+        self.insert_calls: list[dict[str, object]] = []
+        self.delete_calls: list[dict[str, object]] = []
+
+    def list(self, **kwargs):
+        self.list_calls.append(kwargs)
+        index = int(kwargs.get("pageToken") or 0)
+        payload: dict[str, object] = {"items": self.pages[index]}
+        if index + 1 < len(self.pages):
+            payload["nextPageToken"] = str(index + 1)
+        return _FakeExecute(payload)
+
+    def insert(self, **kwargs):
+        self.insert_calls.append(kwargs)
+        if self.insert_error:
+            raise self.insert_error
+        return _FakeExecute({"id": "new-task", "status": "needsAction", **kwargs["body"]})
+
+    def delete(self, **kwargs):
+        self.delete_calls.append(kwargs)
+        if self.delete_error:
+            raise self.delete_error
+        return _FakeExecute("")
+
+
+def _http_error(status: int, message: str, reason: str = "") -> HttpError:
+    content = json.dumps(
+        {"error": {"code": status, "message": message, "errors": [{"reason": reason}]}}
+    ).encode()
+    return HttpError(httplib2.Response({"status": status}), content)
+
+
+def _install_write_service(monkeypatch, tasks_resource, tasklists=None):
+    service = _FakeService(_FakeTasklistsResource(tasklists or []), tasks_resource)
+    builds: list[dict[str, object]] = []
+
+    def _build(_settings, **kwargs):
+        builds.append(kwargs)
+        return service
+
+    monkeypatch.setattr("app.services.google_tasks.client._build_tasks_service", _build)
+    return service, builds
+
+
+def test_create_task_inserts_into_default_list_with_due_midnight_utc(
+    monkeypatch, runtime_config
+) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource()
+    service, builds = _install_write_service(monkeypatch, tasks_resource)
+
+    result = create_task(
+        settings=settings,
+        title="  Renew passport  ",
+        notes="Bring the old passport.",
+        due="2026-12-24",
+    )
+
+    assert result["success"] is True
+    assert result["created"] is True
+    assert result["task"]["id"] == "new-task"
+    assert result["task"]["title"] == "Renew passport"
+    assert result["task"]["due"] == "2026-12-24T00:00:00.000Z"
+    assert set(result) == {"success", "created", "task"}
+    assert tasks_resource.insert_calls == [
+        {
+            "tasklist": "@default",
+            "body": {
+                "title": "Renew passport",
+                "notes": "Bring the old passport.",
+                "due": "2026-12-24T00:00:00.000Z",
+            },
+        }
+    ]
+    assert tasks_resource.list_calls[0]["tasklist"] == "@default"
+    assert tasks_resource.list_calls[0]["showCompleted"] is False
+    assert builds == [{"require_write": True}]
+    assert service.closed is True
+
+
+def test_create_task_returns_existing_open_task_from_a_later_page(
+    monkeypatch, runtime_config
+) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource(
+        pages=[
+            [{"id": f"task-{index}", "title": f"Other {index}", "status": "needsAction"} for index in range(100)],
+            [
+                {"id": "done", "title": "renew passport", "status": "completed"},
+                {"id": "match", "title": " RENEW Passport ", "status": "needsAction"},
+            ],
+        ]
+    )
+    service, _builds = _install_write_service(
+        monkeypatch, tasks_resource, tasklists=[{"id": "list-1", "title": "Personal"}]
+    )
+
+    result = create_task(settings=settings, title="Renew passport", tasklist_title="Personal")
+
+    assert result == {
+        "success": True,
+        "created": False,
+        "task": result["task"],
+    }
+    assert result["task"]["id"] == "match"
+    assert [call.get("pageToken") for call in tasks_resource.list_calls] == [None, "1"]
+    assert all(call["tasklist"] == "list-1" for call in tasks_resource.list_calls)
+    assert tasks_resource.insert_calls == []
+    assert service.closed is True
+
+
+def test_create_task_ignores_completed_match_and_creates(monkeypatch, runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource(
+        pages=[[{"id": "done", "title": "Renew passport", "status": "completed"}]]
+    )
+    _install_write_service(monkeypatch, tasks_resource)
+
+    result = create_task(settings=settings, title="Renew passport", tasklist_id="list-1")
+
+    assert result["created"] is True
+    assert tasks_resource.insert_calls[0]["tasklist"] == "list-1"
+    assert tasks_resource.insert_calls[0]["body"] == {"title": "Renew passport"}
+
+
+def test_create_task_without_skip_if_exists_does_not_list(monkeypatch, runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource(
+        pages=[[{"id": "match", "title": "Renew passport", "status": "needsAction"}]]
+    )
+    _install_write_service(monkeypatch, tasks_resource)
+
+    result = create_task(settings=settings, title="Renew passport", skip_if_exists=False)
+
+    assert result["created"] is True
+    assert tasks_resource.list_calls == []
+    assert len(tasks_resource.insert_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"title": "  "}, "title is required"),
+        ({"title": "Task", "due": "2026-02-30"}, "due must be a YYYY-MM-DD date"),
+        ({"title": "Task", "due": "20261224"}, "due must be a YYYY-MM-DD date"),
+        ({"title": "Task", "due": "2026-12-24T10:00:00Z"}, "due must be a YYYY-MM-DD date"),
+        (
+            {"title": "Task", "tasklist_id": "list-1", "tasklist_title": "Personal"},
+            "at most one of tasklist_id or tasklist_title",
+        ),
+    ],
+)
+def test_create_task_validates_input(runtime_config, kwargs, message) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+
+    with pytest.raises(ValueError, match=message):
+        create_task(settings=settings, **kwargs)
+
+
+def test_create_task_explains_insufficient_scope_403(monkeypatch, runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource(
+        insert_error=_http_error(
+            403, "Request had insufficient authentication scopes.", "insufficientPermissions"
+        )
+    )
+    service, _builds = _install_write_service(monkeypatch, tasks_resource)
+
+    with pytest.raises(GoogleTasksApiError, match="Run `uv run google-tasks-auth` again"):
+        create_task(settings=settings, title="Task", skip_if_exists=False)
+    assert service.closed is True
+
+
+def test_create_task_rejects_readonly_token_before_calling_google(
+    monkeypatch, runtime_config
+) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    _write_token(settings.token_path(), scopes=[_READONLY_SCOPE])
+
+    def _no_build(*_args, **_kwargs):
+        raise AssertionError("must not build a Google client")
+
+    monkeypatch.setattr("googleapiclient.discovery.build", _no_build)
+
+    with pytest.raises(GoogleTasksApiError, match="does not grant write access"):
+        create_task(settings=settings, title="Task")
+
+
+def test_delete_task_uses_default_list(monkeypatch, runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource()
+    service, builds = _install_write_service(monkeypatch, tasks_resource)
+
+    result = delete_task(settings=settings, task_id=" task-1 ")
+
+    assert result == {"success": True, "deleted": True}
+    assert tasks_resource.delete_calls == [{"tasklist": "@default", "task": "task-1"}]
+    assert builds == [{"require_write": True}]
+    assert service.closed is True
+
+
+def test_delete_task_resolves_tasklist_title(monkeypatch, runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource()
+    _install_write_service(
+        monkeypatch, tasks_resource, tasklists=[{"id": "list-1", "title": "Personal"}]
+    )
+
+    delete_task(settings=settings, task_id="task-1", tasklist_title="Personal")
+
+    assert tasks_resource.delete_calls == [{"tasklist": "list-1", "task": "task-1"}]
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_delete_task_treats_missing_task_as_deleted(monkeypatch, runtime_config, status) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource(delete_error=_http_error(status, "Not Found", "notFound"))
+    service, _builds = _install_write_service(monkeypatch, tasks_resource)
+
+    result = delete_task(settings=settings, task_id="task-1", tasklist_id="list-1")
+
+    assert result == {"success": True, "deleted": True}
+    assert service.closed is True
+
+
+def test_delete_task_wraps_other_google_errors(monkeypatch, runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource(delete_error=_http_error(500, "Backend Error", "backendError"))
+    _install_write_service(monkeypatch, tasks_resource)
+
+    with pytest.raises(GoogleTasksApiError, match="Backend Error"):
+        delete_task(settings=settings, task_id="task-1")
+
+
+def test_delete_task_explains_insufficient_scope_403(monkeypatch, runtime_config) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+    tasks_resource = _WriteTasksResource(
+        delete_error=_http_error(
+            403, "Request had insufficient authentication scopes.", "insufficientPermissions"
+        )
+    )
+    _install_write_service(monkeypatch, tasks_resource)
+
+    with pytest.raises(GoogleTasksApiError, match="Run `uv run google-tasks-auth` again"):
+        delete_task(settings=settings, task_id="task-1")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"task_id": " "}, "task_id is required"),
+        (
+            {"task_id": "task-1", "tasklist_id": "list-1", "tasklist_title": "Personal"},
+            "at most one of tasklist_id or tasklist_title",
+        ),
+    ],
+)
+def test_delete_task_validates_input(runtime_config, kwargs, message) -> None:
+    runtime_config()
+    settings = get_google_tasks_settings()
+
+    with pytest.raises(ValueError, match=message):
+        delete_task(settings=settings, **kwargs)

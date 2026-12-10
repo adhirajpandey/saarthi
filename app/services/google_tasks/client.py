@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Mapping
+from datetime import date
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -25,6 +27,8 @@ REAUTHORIZE_FOR_WRITES_MESSAGE = (
 )
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
+DEFAULT_TASKLIST_ID = "@default"
+DUE_DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class GoogleTasksApiError(RuntimeError):
@@ -105,6 +109,85 @@ class TaskLookup(BaseModel):
             raise ValueError("task_id is required")
         if bool(self.tasklist_id) == bool(self.tasklist_title):
             raise ValueError("exactly one of tasklist_id or tasklist_title must be provided")
+        return self
+
+
+def _normalize_write_target(payload: dict[str, Any], fields: tuple[str, ...]) -> None:
+    for field in fields:
+        field_value = payload.get(field)
+        if isinstance(field_value, str):
+            payload[field] = field_value.strip() or None
+
+
+def _validate_optional_tasklist_selector(tasklist_id: str | None, tasklist_title: str | None) -> None:
+    if tasklist_id and tasklist_title:
+        raise ValueError("at most one of tasklist_id or tasklist_title may be provided")
+
+
+def _is_calendar_date(value: str) -> bool:
+    if not DUE_DATE_PATTERN.fullmatch(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+class TaskCreate(BaseModel):
+    """Validated Google task creation input."""
+
+    title: str | None = None
+    notes: str | None = None
+    due: str | None = None
+    tasklist_id: str | None = None
+    tasklist_title: str | None = None
+    skip_if_exists: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize(cls, value: object) -> object:
+        if not isinstance(value, Mapping):
+            return value
+        payload = dict(value)
+        _normalize_write_target(payload, ("title", "notes", "due", "tasklist_id", "tasklist_title"))
+        return payload
+
+    @model_validator(mode="after")
+    def _validate_create(self) -> "TaskCreate":
+        if not self.title:
+            raise ValueError("title is required")
+        if self.due is not None and not _is_calendar_date(self.due):
+            raise ValueError("due must be a YYYY-MM-DD date")
+        _validate_optional_tasklist_selector(self.tasklist_id, self.tasklist_title)
+        return self
+
+    def due_timestamp(self) -> str | None:
+        """Return the due date as RFC 3339 midnight UTC, as Google Tasks expects."""
+        return f"{self.due}T00:00:00.000Z" if self.due else None
+
+
+class TaskDelete(BaseModel):
+    """Validated Google task deletion input."""
+
+    task_id: str | None = None
+    tasklist_id: str | None = None
+    tasklist_title: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize(cls, value: object) -> object:
+        if not isinstance(value, Mapping):
+            return value
+        payload = dict(value)
+        _normalize_write_target(payload, ("task_id", "tasklist_id", "tasklist_title"))
+        return payload
+
+    @model_validator(mode="after")
+    def _validate_delete(self) -> "TaskDelete":
+        if not self.task_id:
+            raise ValueError("task_id is required")
+        _validate_optional_tasklist_selector(self.tasklist_id, self.tasklist_title)
         return self
 
 
@@ -500,3 +583,163 @@ def get_task(
         "success": True,
         "task": _normalize_task(payload),
     }
+
+
+def _http_status(exc: Exception) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_insufficient_scope_error(exc: Exception) -> bool:
+    if _http_status(exc) != 403:
+        return False
+    content = getattr(exc, "content", b"")
+    if isinstance(content, bytes):
+        content = content.decode("utf-8", errors="replace")
+    text = f"{exc} {content}".lower()
+    return "insufficient" in text and ("scope" in text or "permission" in text)
+
+
+def _title_key(title: object) -> str | None:
+    return title.strip().casefold() if isinstance(title, str) else None
+
+
+def _find_open_task_by_title(service: Any, *, tasklist_id: str, title: str) -> Mapping[str, Any] | None:
+    wanted = _title_key(title)
+    page_token: str | None = None
+    while True:
+        params: dict[str, Any] = {
+            "tasklist": tasklist_id,
+            "maxResults": 100,
+            "showCompleted": False,
+            "showHidden": False,
+            "showDeleted": False,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        payload = service.tasks().list(**params).execute()
+        for item in payload.get("items") or []:
+            if (
+                isinstance(item, Mapping)
+                and item.get("status") == "needsAction"
+                and not item.get("deleted")
+                and _title_key(item.get("title")) == wanted
+            ):
+                return item
+        next_page_token = payload.get("nextPageToken")
+        if not next_page_token or next_page_token == page_token:
+            return None
+        page_token = next_page_token
+
+
+def create_task(
+    *,
+    settings: GoogleTasksSettings,
+    title: str,
+    notes: str | None = None,
+    due: str | None = None,
+    tasklist_id: str | None = None,
+    tasklist_title: str | None = None,
+    skip_if_exists: bool = True,
+) -> dict[str, Any]:
+    """Create a Google task, or return a matching open task when asked to."""
+    try:
+        request = TaskCreate.model_validate(
+            {
+                "title": title,
+                "notes": notes,
+                "due": due,
+                "tasklist_id": tasklist_id,
+                "tasklist_title": tasklist_title,
+                "skip_if_exists": skip_if_exists,
+            }
+        )
+    except ValidationError as exc:
+        message = exc.errors()[0]["msg"] if exc.errors() else "invalid task"
+        raise ValueError(message) from exc
+
+    created = False
+    try:
+        service = _build_tasks_service(settings, require_write=True)
+        resolved_tasklist_id, _resolved_tasklist_title = _resolve_tasklist_id(
+            service,
+            tasklist_id=request.tasklist_id or (None if request.tasklist_title else DEFAULT_TASKLIST_ID),
+            tasklist_title=request.tasklist_title,
+        )
+        payload = (
+            _find_open_task_by_title(service, tasklist_id=resolved_tasklist_id, title=request.title)
+            if request.skip_if_exists
+            else None
+        )
+        if payload is None:
+            body: dict[str, Any] = {"title": request.title}
+            if request.notes:
+                body["notes"] = request.notes
+            if request.due:
+                body["due"] = request.due_timestamp()
+            payload = service.tasks().insert(tasklist=resolved_tasklist_id, body=body).execute()
+            created = True
+    except GoogleTasksApiError:
+        raise
+    except Exception as exc:
+        if _is_insufficient_scope_error(exc):
+            raise GoogleTasksApiError(REAUTHORIZE_FOR_WRITES_MESSAGE) from exc
+        raise GoogleTasksApiError(str(exc)) from exc
+    finally:
+        if "service" in locals():
+            _close_service(service)
+
+    if not isinstance(payload, Mapping):
+        raise GoogleTasksApiError("Google Tasks API response did not include a task object")
+    return {
+        "success": True,
+        "created": created,
+        "task": _normalize_task(payload),
+    }
+
+
+def delete_task(
+    *,
+    settings: GoogleTasksSettings,
+    task_id: str,
+    tasklist_id: str | None = None,
+    tasklist_title: str | None = None,
+) -> dict[str, Any]:
+    """Delete a Google task. A task that is already gone counts as deleted."""
+    try:
+        request = TaskDelete.model_validate(
+            {
+                "task_id": task_id,
+                "tasklist_id": tasklist_id,
+                "tasklist_title": tasklist_title,
+            }
+        )
+    except ValidationError as exc:
+        message = exc.errors()[0]["msg"] if exc.errors() else "invalid task deletion"
+        raise ValueError(message) from exc
+
+    try:
+        service = _build_tasks_service(settings, require_write=True)
+        resolved_tasklist_id, _resolved_tasklist_title = _resolve_tasklist_id(
+            service,
+            tasklist_id=request.tasklist_id or (None if request.tasklist_title else DEFAULT_TASKLIST_ID),
+            tasklist_title=request.tasklist_title,
+        )
+        service.tasks().delete(tasklist=resolved_tasklist_id, task=request.task_id).execute()
+    except GoogleTasksApiError:
+        raise
+    except Exception as exc:
+        if _is_insufficient_scope_error(exc):
+            raise GoogleTasksApiError(REAUTHORIZE_FOR_WRITES_MESSAGE) from exc
+        if _http_status(exc) not in {404, 410}:
+            raise GoogleTasksApiError(str(exc)) from exc
+    finally:
+        if "service" in locals():
+            _close_service(service)
+
+    return {"success": True, "deleted": True}
