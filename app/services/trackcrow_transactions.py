@@ -125,16 +125,19 @@ def _fetch_transaction_rows(
     params: list[Any] = [user_uuid]
 
     if filters.recipient:
-        clauses.append('(t."recipient" ILIKE %s OR t."recipient_name" ILIKE %s)')
+        clauses.append(
+            '(t."recipient_raw" ILIKE %s OR t."recipient_name" ILIKE %s OR r."displayName" ILIKE %s)'
+        )
         recipient_like = f"%{filters.recipient}%"
-        params.extend([recipient_like, recipient_like])
+        params.extend([recipient_like, recipient_like, recipient_like])
 
     if filters.keyword:
         clauses.append(
-            '(t."recipient" ILIKE %s OR t."recipient_name" ILIKE %s OR t."remarks" ILIKE %s)'
+            '(t."recipient_raw" ILIKE %s OR t."recipient_name" ILIKE %s OR t."remarks" ILIKE %s'
+            ' OR r."displayName" ILIKE %s OR r."note" ILIKE %s)'
         )
         keyword_like = f"%{filters.keyword}%"
-        params.extend([keyword_like, keyword_like, keyword_like])
+        params.extend([keyword_like] * 5)
 
     if filters.category:
         clauses.append('c."name" ILIKE %s')
@@ -155,16 +158,17 @@ def _fetch_transaction_rows(
             t."id",
             t."timestamp",
             t."amount",
-            t."recipient",
+            t."recipient_raw" AS recipient,
             t."recipient_name",
             c."name" AS category,
             s."name" AS subcategory,
             t."type",
             t."remarks",
-            t."location"
+            t."location_raw" AS location
         FROM "public"."transaction" t
-        LEFT JOIN "public"."category" c ON c."id" = t."categoryId"
-        LEFT JOIN "public"."subcategory" s ON s."id" = t."subcategoryId"
+        JOIN "public"."recipient" r ON r."id" = t."recipient_id"
+        LEFT JOIN "public"."category" c ON c."id" = t."category_id"
+        LEFT JOIN "public"."subcategory" s ON s."id" = t."subcategory_id"
         WHERE {" AND ".join(clauses)}
         ORDER BY t."timestamp" DESC
         LIMIT %s
