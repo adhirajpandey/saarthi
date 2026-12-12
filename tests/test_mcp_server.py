@@ -592,6 +592,89 @@ def test_get_personal_google_task_delegates_to_service(monkeypatch, runtime_conf
     assert result["task"]["tasklist_id"] == "list-1"
 
 
+def test_create_personal_google_task_delegates_to_service(monkeypatch, runtime_config) -> None:
+    runtime_config(
+        {
+            "WHATSAPP_ENABLED": True,
+            "WHATSAPP_SOCKET_PATH": _WACLI_SOCKET,
+            "WHATSAPP_TARGET_PERSONAL": _PERSONAL_TARGET,
+        }
+    )
+    server = _load_mcp_server()
+    calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(server, "setup_logging", lambda *_args, **_kwargs: None)
+
+    def _create_task(**kwargs):
+        calls.append(kwargs)
+        return {"success": True, "created": True, "task": {"id": "task-1"}}
+
+    monkeypatch.setattr(server, "create_task", _create_task)
+
+    result = server.create_google_task_tool(title="Renew passport", due="2026-12-24")
+
+    assert result == {"success": True, "created": True, "task": {"id": "task-1"}}
+    assert calls[0]["title"] == "Renew passport"
+    assert calls[0]["due"] == "2026-12-24"
+    assert calls[0]["notes"] is None
+    assert calls[0]["tasklist_id"] is None
+    assert calls[0]["tasklist_title"] is None
+    assert calls[0]["skip_if_exists"] is True
+
+
+def test_delete_personal_google_task_delegates_to_service(monkeypatch, runtime_config) -> None:
+    runtime_config(
+        {
+            "WHATSAPP_ENABLED": True,
+            "WHATSAPP_SOCKET_PATH": _WACLI_SOCKET,
+            "WHATSAPP_TARGET_PERSONAL": _PERSONAL_TARGET,
+        }
+    )
+    server = _load_mcp_server()
+    calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(server, "setup_logging", lambda *_args, **_kwargs: None)
+
+    def _delete_task(**kwargs):
+        calls.append(kwargs)
+        return {"success": True, "deleted": True}
+
+    monkeypatch.setattr(server, "delete_task", _delete_task)
+
+    result = server.delete_google_task_tool(task_id="task-1", tasklist_title="Personal")
+
+    assert result == {"success": True, "deleted": True}
+    assert calls[0]["task_id"] == "task-1"
+    assert calls[0]["tasklist_id"] is None
+    assert calls[0]["tasklist_title"] == "Personal"
+
+
+def test_mcp_server_registers_google_task_write_tools(runtime_config) -> None:
+    runtime_config()
+    server = _load_mcp_server()
+    tools = {
+        component.name: component
+        for key, component in server.mcp._local_provider._components.items()
+        if key.startswith("tool:")
+    }
+
+    assert tools["create_google_task"].parameters["required"] == ["title"]
+    assert set(tools["create_google_task"].parameters["properties"]) == {
+        "title",
+        "notes",
+        "due",
+        "tasklist_id",
+        "tasklist_title",
+        "skip_if_exists",
+    }
+    assert tools["delete_google_task"].parameters["required"] == ["task_id"]
+    assert set(tools["delete_google_task"].parameters["properties"]) == {
+        "task_id",
+        "tasklist_id",
+        "tasklist_title",
+    }
+
+
 def test_get_personal_notion_database_schema_delegates_to_service(
     monkeypatch, runtime_config
 ) -> None:

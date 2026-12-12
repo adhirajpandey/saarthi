@@ -378,8 +378,9 @@ Remarks:
 ### `google-tasks-auth`
 
 Short description:
-Authorizes Saarthi against a personal Google account for read-only Google Tasks
-access and writes authorized-user token JSON to the configured token path.
+Authorizes Saarthi against a personal Google account for read-write Google
+Tasks access (`tasks` scope) and writes authorized-user token JSON to the
+configured token path.
 
 ASCII flow:
 
