@@ -409,3 +409,105 @@ def test_status_works_during_a_run(tmp_path, monkeypatch, capsys):
         monkeypatch.setattr("sys.argv", ["transcribe-recordings", "status"])
         assert main.main() == 0
     assert json.loads(capsys.readouterr().out)["reserved_inr"] == 0
+
+
+def test_library(tmp_path, monkeypatch, capsys):
+    for name, value in environment(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    root = tmp_path / "in"
+    out = root / "transcripts"
+    out.mkdir()
+    name = "Copy of 31 Dec at 11_50\u202fpm.m4a"
+    (root / name).write_bytes(b"audio")
+    (root / "duplicate.m4a").write_bytes(b"audio")
+    (root / "missing.m4a").write_bytes(b"other")
+    (out / "part.md").write_text("[00:00:03] फ़ॉक्स तीन\ncontinued\n\n[00:00:07] Foxes")
+    (out / "duplicate.md").write_text("[00:00:03] Fox")
+    (out / "spellings.json").write_text(json.dumps({"फ़ॉक्स": "fox"}))
+    topics = out / "topics.json"
+    topics.write_text(json.dumps({" ".join(name.split()): {
+        "office": True, "parts": [{"path": "part.md", "offset": 60}]
+    }}))
+    probe = Mock(return_value=("2024-12-31 23:50:00", 8))
+    monkeypatch.setattr(main.library, "probe", probe)
+
+    def cli(*args):
+        monkeypatch.setattr("sys.argv", ["recordings", *args])
+        assert main.main() == 0
+        return capsys.readouterr().out
+
+    with pytest.raises(SystemExit, match="activate first"):
+        cli("run")
+    assert "unchanged" in cli("rebuild")
+    assert probe.call_count == 3
+    path = out / "recordings.db"
+    assert path.stat().st_mode & 0o777 == 0o600
+    with main.library.readonly(out / "jobs-backup.sqlite3") as backup:
+        assert backup.execute("select count(*) from jobs").fetchone() == (0,)
+    assert len(cli("list", "--all").splitlines()) == 3
+    assert len(cli("list").splitlines()) == 2
+    lines = cli("search", "foxes", "--office", "--from", "2024-12-31",
+                "--to", "2024-12-31", "--source", "phone", "--min-minutes", "7").splitlines()
+    assert len(lines) == 3 and "00:01:07" in lines[1]
+    assert "00:01:03 [फ़ॉक्स]" in lines[2] and "continued" in lines[2]
+    for word in ("फ़ॉक्स", "फ़ॉक्स", "fox"):
+        assert len(cli("search", word).splitlines()) == 3
+    assert "1 recordings" in cli("search", "zebra")
+    (out / "part.md").write_text("[00:00:01] Updated")
+    cli("rebuild")
+    assert probe.call_count == 3
+    assert "Updated" in cli("search", "updated")
+    previous = path.read_bytes()
+    topics.write_text("{")
+    with pytest.raises(SystemExit, match="catalog update failed"):
+        cli("rebuild")
+    assert path.read_bytes() == previous
+
+
+def test_library_dates(monkeypatch):
+    result = Mock(stdout=b'{"format":{"duration":"120","tags":{"creation_time":"2025-01-01T00:01:00Z"}}}')
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=result))
+    assert main.library.probe(Path("Copy of 31 Dec at 11_50 pm.m4a")) == ("2024-12-31 23:50:00", 2)
+    watch = Path("clip_W_20250101_000100.m4a")
+    assert main.library.probe(watch) == ("2024-12-31 23:59:00", 2)
+    result.stdout = b"{}"
+    assert main.library.probe(watch) == ("2025-01-01 00:01:00", None)
+
+@pytest.mark.parametrize("damage", ["empty", "garbage", "legacy"])
+def test_disposable_catalog(tmp_path, damage):
+    path = tmp_path / "recordings.db"
+    path.write_bytes(b"garbage" if damage == "garbage" else b"")
+    if damage == "legacy":
+        with main.sqlite3.connect(path) as old:
+            old.executescript("create table metadata(signature); create table recordings(path)")
+    with main.open_db(tmp_path) as jobs:
+        main.library.rebuild(jobs, tmp_path, [], main.digest)
+    with main.library.readonly(path) as db:
+        assert db.execute("select minutes from recordings").fetchall() == []
+
+
+def test_catalog_limits_and_duplicate(tmp_path, monkeypatch, capsys):
+    for name, value in environment(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    root = tmp_path / "in"
+    out = root / "transcripts"
+    out.mkdir()
+    monkeypatch.setattr(main.library, "probe", lambda p: ("2024-06-01 10:00:00", 5))
+    for i in range(11):
+        (root / f"{i}.m4a").write_text(str(i))
+        (out / f"{i}.md").write_text("[00:00:02] Lamps\n" * (5 if i == 10 else 1))
+    (root / "copy.m4a").write_text("0")
+
+    def cli(*args):
+        monkeypatch.setattr("sys.argv", ["recordings", *args])
+        assert main.main() == 0
+        return capsys.readouterr().out
+
+    cli("rebuild")
+    assert "copy.m4a duplicate" in cli("list", "--all")
+    assert "0 recordings" in cli("search", "zebra")
+    result = cli("search", "lamp")
+    assert "5 matches" in result.splitlines()[0]
+    assert "2 more passages" in result and "1 more recording" in result
+    assert result.count("Lamps") == 12
+    assert cli("search", "lamp", "--full").count("Lamps") == 15

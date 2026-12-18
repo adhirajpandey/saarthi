@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import audio, providers
+from . import audio, library, providers
 
 DAY = 86400
 SETTLE_SECONDS = 120
@@ -333,7 +333,11 @@ def main():
     commands.add_parser("file", help="transcribe one recording, old or new").add_argument(
         "filename", help="path inside the recordings folder"
     )
+    commands.add_parser("rebuild", help="refresh the local recording catalog")
+    library.arguments(commands)
     args = parser.parse_args()
+    if args.action in ("list", "search"):
+        return library.query(args, Path(os.environ["TRANSCRIPTS_DIR"]))
     folder = Path(os.environ["TRANSCRIPTION_STATE_DIR"]).resolve()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if args.action == "status":
@@ -349,7 +353,15 @@ def main():
         if args.action == "activate":
             activate(db, settings)
             return 0
-        return transcribe(db, folder, settings, getattr(args, "filename", None))
+        try:
+            if args.action != "rebuild":
+                return transcribe(db, folder, settings, getattr(args, "filename", None))
+        finally:
+            try:
+                library.rebuild(db, settings.transcripts, inventory(settings), digest)
+            except Exception as exc:
+                raise SystemExit(f"Recording catalog update failed: {exc}") from None
+        return 0
 
 
 if __name__ == "__main__":
