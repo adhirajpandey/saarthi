@@ -40,5 +40,7 @@ CMD ["uv", "run", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "800
 FROM base AS ops
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends postgresql-client rclone \
+    && apt-get install -y --no-install-recommends postgresql-client rclone ffmpeg libgomp1 \
     && rm -rf /var/lib/apt/lists/*
+
+RUN uv sync --frozen --no-dev --group transcription
