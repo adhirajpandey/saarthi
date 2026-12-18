@@ -166,6 +166,7 @@ def test_soniox_resumes_after_unclear_submission(pipeline, monkeypatch):
     body = api.call_args.kwargs["json"]
     assert body["model"] == "stt-async-v6"
     assert body["context"] == {"terms": ["Example"]}
+    assert body["language_hints"] == ["hi", "en"]
     job = {"client_reference_id": body["client_reference_id"], "id": "job"}
     api.side_effect = [
         reply({"transcriptions": [job]}),

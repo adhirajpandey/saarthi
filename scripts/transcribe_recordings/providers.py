@@ -95,6 +95,8 @@ def soniox(audio, state, save, terms):
                 "client_reference_id": state["reference"],
                 "enable_speaker_diarization": False,
                 "enable_language_identification": True,
+                # Without these, Soniox can write a whole Hindi recording in Urdu script.
+                "language_hints": ["hi", "en"],
             }
             if terms:
                 body["context"] = {"terms": soniox_terms(terms)}
