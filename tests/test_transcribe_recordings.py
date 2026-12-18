@@ -1,0 +1,395 @@
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from scripts.transcribe_recordings import audio, main, providers
+
+WATCH = Path("Sounds/Watch")
+
+
+class Pipeline:
+    def __init__(self, tmp_path):
+        self.root = tmp_path / "input"
+        self.out = tmp_path / "output"
+        self.folder = tmp_path / "state"
+        (self.root / WATCH).mkdir(parents=True)
+        self.folder.mkdir()
+        self.db = main.open_db(self.folder)
+        self.settings = main.Settings(
+            recordings=self.root,
+            transcripts=self.out,
+            routes={
+                Path("."): ("soniox", "stt-async-v6"),
+                WATCH: ("sarvam", "saaras:v4"),
+            },
+            budget=30000,
+            auto_hours=72,
+            trial_days=14,
+        )
+
+    def create(self, name, content, age=300):
+        path = self.root / name
+        path.write_bytes(content)
+        os.utime(path, (time.time() - age,) * 2)
+        return path
+
+    def activate(self):
+        main.activate(self.db, self.settings)
+
+    def run(self, filename=None):
+        return main.transcribe(self.db, self.folder, self.settings, filename)
+
+    def shift_start(self, days):
+        with self.db:
+            self.db.execute("update activation set start=start-?", (days * main.DAY,))
+
+    def stages(self):
+        return {job["path"]: job["stage"] for job in main.status(self.db)["jobs"]}
+
+
+@pytest.fixture
+def pipeline(tmp_path, monkeypatch):
+    monkeypatch.setenv("SONIOX_API_KEY", "test")
+    monkeypatch.setenv("SARVAM_API_KEY", "test")
+    monkeypatch.setattr(providers.time, "sleep", Mock())
+    monkeypatch.setattr(providers.httpx, "request", Mock(side_effect=AssertionError))
+
+    def prepare(source, target):
+        target.write_bytes(source.read_bytes())
+        return {"cuts": [], "seconds": 10, "original_seconds": 10}
+
+    monkeypatch.setattr(audio, "prepare", Mock(side_effect=prepare))
+    return Pipeline(tmp_path)
+
+
+def use(monkeypatch, provider, result):
+    adapter = Mock(return_value=result)
+    monkeypatch.setitem(providers.ADAPTERS, provider, adapter)
+    if provider == "soniox":
+        monkeypatch.setitem(providers.CLEANUP, provider, Mock())
+    return adapter
+
+
+def reply(data):
+    return Mock(json=lambda: data)
+
+
+SONIOX = {"tokens": [{"start_ms": 100, "end_ms": 200, "text": "hi"}]}
+SARVAM = {"segments": [{"start": 0, "end": 5, "text": "hello"}]}
+
+
+def test_only_new_recordings_are_transcribed_once(pipeline, monkeypatch):
+    pipeline.create("old.m4a", b"old")
+    with pytest.raises(SystemExit, match="activate first"):
+        pipeline.run()
+    pipeline.activate()
+    pipeline.create("renamed.M4A", b"old")
+    pipeline.create("fresh.m4a", b"new", 0)
+    pipeline.create(WATCH / "new.m4a", b"watch", 4 * main.DAY)
+    pipeline.activate()
+    watch = use(monkeypatch, "sarvam", SARVAM)
+    phone = use(monkeypatch, "soniox", SONIOX)
+    assert pipeline.run() == pipeline.run() == 0
+    watch.assert_called_once()
+    phone.assert_not_called()
+    text = (pipeline.out / WATCH / "new.md").read_text()
+    assert text.startswith("# Sounds/Watch/new.m4a\n\nsarvam/saaras:v4. Length 00:00:10")
+    assert text.endswith("\n\n[00:00:00] hello\n")
+    assert main.spent(pipeline.db) == 65
+
+
+def test_old_recording_on_request(pipeline, monkeypatch):
+    pipeline.create("1 Jan at 9_00\u202fpm.m4a", b"old")
+    pipeline.activate()
+    phone = use(monkeypatch, "soniox", SONIOX)
+    assert pipeline.run("1 Jan at 9_00 pm.m4a") == 0
+    assert pipeline.run("1 Jan at 9_00 pm.m4a") == 0
+    phone.assert_called_once()
+    assert main.spent(pipeline.db) == 30
+    with pytest.raises(SystemExit, match="no such recording"):
+        pipeline.run("missing.m4a")
+
+
+def test_files_are_hashed_once(pipeline, monkeypatch):
+    path = pipeline.create("old.m4a", b"old")
+    digest = Mock(side_effect=main.digest)
+    monkeypatch.setattr(main, "digest", digest)
+    pipeline.activate()
+    pipeline.run()
+    pipeline.run()
+    digest.assert_called_once_with(path)
+
+
+def test_budget_holds_without_decoding_again(pipeline, monkeypatch):
+    pipeline.activate()
+    pipeline.create("new.m4a", b"new")
+    phone = use(monkeypatch, "soniox", SONIOX)
+    pipeline.settings.budget = 29
+    assert pipeline.run() == pipeline.run() == 0
+    assert pipeline.stages() == {"new.m4a": "held"}
+    assert main.spent(pipeline.db) == 0
+    audio.prepare.assert_called_once()
+    phone.assert_not_called()
+    pipeline.settings.budget = 30
+    assert pipeline.run() == 0
+    assert pipeline.stages() == {"new.m4a": "done"}
+
+
+def test_automatic_window_then_requests_then_nothing(pipeline, monkeypatch):
+    pipeline.activate()
+    pipeline.shift_start(4)
+    pipeline.create("fresh.m4a", b"fresh")
+    phone = use(monkeypatch, "soniox", SONIOX)
+    assert pipeline.run() == 0
+    phone.assert_not_called()
+    assert pipeline.run("fresh.m4a") == 0
+    phone.assert_called_once()
+    pipeline.shift_start(11)
+    pipeline.create("other.m4a", b"other")
+    with pytest.raises(SystemExit, match="trial expired"):
+        pipeline.run("other.m4a")
+    phone.assert_called_once()
+
+
+def test_soniox_resumes_after_unclear_submission(pipeline, monkeypatch):
+    pipeline.settings.terms = ["Example"]
+    pipeline.activate()
+    pipeline.create("new.m4a", b"audio")
+    api = Mock(side_effect=[reply({"id": "file"}), TimeoutError()])
+    monkeypatch.setattr(providers, "soniox_api", api)
+    assert pipeline.run() == 1
+    body = api.call_args.kwargs["json"]
+    assert body["model"] == "stt-async-v6"
+    assert body["context"] == {"terms": ["Example"]}
+    job = {"client_reference_id": body["client_reference_id"], "id": "job"}
+    api.side_effect = [
+        reply({"transcriptions": [job]}),
+        reply({"status": "completed"}),
+        reply(SONIOX),
+        None,
+        None,
+    ]
+    assert pipeline.run() == 0
+    assert sum(call.args == ("POST", "transcriptions") for call in api.call_args_list) == 1
+    assert [call.args for call in api.call_args_list[-2:]] == [
+        ("DELETE", "transcriptions/job"),
+        ("DELETE", "files/file"),
+    ]
+    assert main.spent(pipeline.db) == 30
+
+
+def test_soniox_refusal_is_retried(pipeline, monkeypatch):
+    pipeline.activate()
+    pipeline.create("new.m4a", b"audio")
+    api = Mock(side_effect=[reply({"id": "file"}), providers.RequestError(402)])
+    monkeypatch.setattr(providers, "soniox_api", api)
+    assert pipeline.run() == 1
+    assert main.status(pipeline.db)["jobs"][0]["error"] == "RequestError: HTTP 402"
+    api.side_effect = [
+        reply({"id": "job"}),
+        reply({"status": "completed"}),
+        reply(SONIOX),
+        None,
+        None,
+    ]
+    assert pipeline.run() == 0
+    assert pipeline.stages() == {"new.m4a": "done"}
+    assert main.spent(pipeline.db) == 30
+
+
+def test_soniox_failed_job_is_not_polled_again(pipeline, monkeypatch):
+    pipeline.activate()
+    pipeline.create("new.m4a", b"audio")
+    failed = {"status": "error", "error_type": "bad_audio"}
+    api = Mock(side_effect=[reply({"id": "f"}), reply({"id": "j"}), reply(failed), None, None])
+    monkeypatch.setattr(providers, "soniox_api", api)
+    assert pipeline.run() == 1
+    assert pipeline.run() == 0
+    assert main.status(pipeline.db)["jobs"][0]["error"] == "JobFailed: bad_audio"
+    use(monkeypatch, "soniox", SONIOX)
+    assert pipeline.run("new.m4a") == 0
+    assert main.spent(pipeline.db) == 60
+
+
+def test_sarvam_resumes_the_same_job(pipeline, monkeypatch):
+    pipeline.settings.terms = [f"term {n}" for n in range(60)]
+    pipeline.activate()
+    pipeline.create(WATCH / "a.m4a", b"a")
+    done = {
+        "job_state": "Completed",
+        "job_details": [{"state": "Success", "outputs": [{"file_name": "a.json"}]}],
+    }
+    api = Mock(
+        side_effect=[
+            {"job_id": "a"},
+            {"upload_urls": {"audio.wav": {"file_url": "https://storage"}}},
+            {"job_state": "Accepted"},
+            TimeoutError(),
+            {"job_state": "Running"},
+            done,
+            {"download_urls": {"a.json": {"file_url": "https://storage"}}},
+        ]
+    )
+    monkeypatch.setattr(providers, "sarvam_api", api)
+    result = {
+        "timestamps": {
+            "chunks": ["hello"],
+            "start_time_seconds": [1],
+            "end_time_seconds": [2],
+        }
+    }
+    storage = Mock(side_effect=[None, reply(result)])
+    monkeypatch.setattr(providers, "request", storage)
+    assert pipeline.run() == 1
+    assert pipeline.run() == 0
+    assert "[00:00:01] hello" in (pipeline.out / WATCH / "a.md").read_text()
+    assert storage.call_count == 2
+    assert sum(call.args == ("POST", "/a/start") for call in api.call_args_list) == 1
+    parameters = api.call_args_list[0].kwargs["json"]["job_parameters"]
+    assert parameters["model"] == "saaras:v4"
+    assert parameters["mode"] == "codemix"
+    assert len(parameters["keyterms"]) == 50
+    assert main.spent(pipeline.db) == 65
+
+
+def test_skips_broken_hidden_and_unfinished(pipeline, monkeypatch):
+    pipeline.activate()
+    for name in ("broken.m4a", "progress.part.m4a", "backup.old.m4a", ".hidden.m4a"):
+        pipeline.create(name, name.encode())
+    pipeline.create("empty.m4a", b"")
+    prepare = Mock(side_effect=subprocess.CalledProcessError(1, "ffmpeg"))
+    monkeypatch.setattr(audio, "prepare", prepare)
+    assert pipeline.run() == pipeline.run() == 0
+    prepare.assert_called_once()
+    assert pipeline.stages() == {"broken.m4a": "invalid"}
+    assert main.spent(pipeline.db) == 0
+
+
+def test_recording_too_long_for_the_provider(pipeline, monkeypatch):
+    pipeline.activate()
+    pipeline.create(WATCH / "long.m4a", b"long")
+    info = {"cuts": [], "seconds": 7201, "original_seconds": 9000}
+    monkeypatch.setattr(audio, "prepare", Mock(return_value=info))
+    assert pipeline.run() == 0
+    job = main.status(pipeline.db)["jobs"][0]
+    assert (job["stage"], job["error"]) == ("invalid", "longer than sarvam accepts")
+
+
+def test_a_reused_name_does_not_overwrite(pipeline, monkeypatch):
+    pipeline.activate()
+    use(monkeypatch, "soniox", SONIOX)
+    pipeline.create("new.m4a", b"one")
+    assert pipeline.run() == 0
+    pipeline.create("new.m4a", b"two")
+    assert pipeline.run() == 1
+    assert main.spent(pipeline.db) == 30
+
+
+def test_trim_keeps_original_times(tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", Mock())
+    (tmp_path / "tone.pcm").write_bytes(bytes(160000))
+    monkeypatch.setattr(audio, "probabilities", lambda samples: [(0, 0.4), (64000, 0.4)])
+    state = audio.prepare(tmp_path / "tone.m4a", tmp_path / "tone.wav")
+    state |= {"provider": "sarvam", "model": "m", "path": "tone.m4a"}
+    assert state["original_seconds"] == 5 and state["seconds"] < 3
+    text, warning = audio.render({"segments": [{"start": 1.1, "end": 1.2, "text": "yes"}]}, state)
+    assert "[00:00:04] yes" in text and not warning
+
+
+@pytest.mark.parametrize(
+    "segments",
+    [
+        [],
+        [{"start": 0, "end": 1, "text": "short"}],
+        [{"start": 29, "end": 28, "text": "backwards"}],
+        [{"start": 0, "end": 99, "text": "too long"}],
+    ],
+)
+def test_suspicious_transcripts_are_kept_and_flagged(segments):
+    state = {
+        "cuts": [],
+        "seconds": 30,
+        "original_seconds": 30,
+        "provider": "sarvam",
+        "model": "m",
+        "path": "a.m4a",
+    }
+    text, warning = audio.render({"segments": segments}, state)
+    assert warning and "Review for possible omissions" in text
+    assert all(item["text"] in text for item in segments)
+
+
+def test_soniox_words_are_never_split():
+    state = {
+        "cuts": [],
+        "seconds": 40,
+        "original_seconds": 40,
+        "provider": "soniox",
+        "model": "m",
+        "path": "a.m4a",
+    }
+    tokens = [
+        {"start_ms": n * 1000, "end_ms": n * 1000 + 900, "text": text}
+        for n, text in enumerate([" one"] * 25 + ["s", " two", " three"])
+    ]
+    tokens.append({"start_ms": 39000, "end_ms": 39500, "text": " four"})
+    text, _ = audio.render({"tokens": tokens}, state)
+    lines = text.splitlines()
+    assert lines[4].startswith("[00:00:00] one one") and lines[4].endswith(" ones")
+    assert lines[6:] == ["[00:00:26] two three", "", "[00:00:39] four"]
+
+
+def environment(tmp_path, **changes):
+    (tmp_path / "in").mkdir(exist_ok=True)
+    return {
+        "RECORDINGS_DIR": str(tmp_path / "in"),
+        "TRANSCRIPTS_DIR": str(tmp_path / "in/transcripts"),
+        "TRANSCRIPTION_STATE_DIR": str(tmp_path / "state"),
+        "TRANSCRIPTION_ROUTES": json.dumps({".": "soniox/stt-async-v6"}),
+        "TRANSCRIPTION_BUDGET_PAISE": "30000",
+        "TRANSCRIPTION_AUTO_HOURS": "72",
+        "TRANSCRIPTION_TRIAL_DAYS": "14",
+    } | changes
+
+
+def test_settings(tmp_path, monkeypatch):
+    terms = tmp_path / "terms.txt"
+    terms.write_text("First\n\n Second \n")
+    for name, value in environment(tmp_path, TRANSCRIPTION_TERMS_FILE=str(terms)).items():
+        monkeypatch.setenv(name, value)
+    settings = main.Settings.load()
+    assert settings.routes == {Path("."): ("soniox", "stt-async-v6")}
+    assert settings.terms == ["First", "Second"]
+    for name, value in [
+        ("TRANSCRIPTION_ROUTES", '{".": "other/model"}'),
+        ("TRANSCRIPTION_ROUTES", '{"../elsewhere": "soniox/m"}'),
+        ("TRANSCRIPTION_AUTO_HOURS", "999"),
+        ("TRANSCRIPTS_DIR", str(tmp_path / "in")),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setenv(name, value)
+            with pytest.raises(SystemExit):
+                main.Settings.load()
+    monkeypatch.delenv("TRANSCRIPTION_BUDGET_PAISE")
+    with pytest.raises(KeyError):
+        main.Settings.load()
+
+
+def test_status_works_during_a_run(tmp_path, monkeypatch, capsys):
+    for name, value in environment(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("sys.argv", ["transcribe-recordings", "activate"])
+    assert main.main() == 0
+    with (tmp_path / "state/lock").open("a") as lock:
+        main.fcntl.flock(lock, main.fcntl.LOCK_EX)
+        monkeypatch.setattr("sys.argv", ["transcribe-recordings", "run"])
+        with pytest.raises(SystemExit, match="another run is active"):
+            main.main()
+        monkeypatch.setattr("sys.argv", ["transcribe-recordings", "status"])
+        assert main.main() == 0
+    assert json.loads(capsys.readouterr().out)["reserved_inr"] == 0

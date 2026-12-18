@@ -24,6 +24,7 @@ dependencies = [
 ]
 
 [project.scripts]
+transcribe-recordings = "scripts.transcribe_recordings.main:main"
 backup-dbs = "scripts.backup_dbs.main:main"
 backup-gdrive = "scripts.backup_gdrive.main:main"
 cloudflare-zones = "scripts.cloudflare_zones.main:main"
@@ -49,3 +50,14 @@ dev = [
     "httpx>=0.28.1",
     "pytest>=9.0.2",
 ]
+transcription = [
+    "httpx>=0.28.1",
+    "onnxruntime>=1.23.2",
+    "silero-vad==6.3",
+]
+
+# Use only the packaged ONNX model. The Python wrapper requires PyTorch.
+[[tool.uv.dependency-metadata]]
+name = "silero-vad"
+version = "6.3"
+requires-dist = []
