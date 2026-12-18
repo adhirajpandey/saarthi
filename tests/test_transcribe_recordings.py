@@ -28,8 +28,6 @@ class Pipeline:
                 WATCH: ("sarvam", "saaras:v4"),
             },
             budget=30000,
-            auto_hours=72,
-            trial_days=14,
         )
 
     def create(self, name, content, age=300):
@@ -43,10 +41,6 @@ class Pipeline:
 
     def run(self, filename=None):
         return main.transcribe(self.db, self.folder, self.settings, filename)
-
-    def shift_start(self, days):
-        with self.db:
-            self.db.execute("update activation set start=start-?", (days * main.DAY,))
 
     def stages(self):
         return {job["path"]: job["stage"] for job in main.status(self.db)["jobs"]}
@@ -90,7 +84,7 @@ def test_only_new_recordings_are_transcribed_once(pipeline, monkeypatch):
     pipeline.activate()
     pipeline.create("renamed.M4A", b"old")
     pipeline.create("fresh.m4a", b"new", 0)
-    pipeline.create(WATCH / "new.m4a", b"watch", 4 * main.DAY)
+    pipeline.create(WATCH / "new.m4a", b"watch", 4 * 86400)
     pipeline.activate()
     watch = use(monkeypatch, "sarvam", SARVAM)
     phone = use(monkeypatch, "soniox", SONIOX)
@@ -140,20 +134,40 @@ def test_budget_holds_without_decoding_again(pipeline, monkeypatch):
     assert pipeline.stages() == {"new.m4a": "done"}
 
 
-def test_automatic_window_then_requests_then_nothing(pipeline, monkeypatch):
+def test_budget_starts_again_each_month(pipeline, monkeypatch):
+    month = Mock(return_value="2030-01")
+    monkeypatch.setattr(main, "this_month", month)
     pipeline.activate()
-    pipeline.shift_start(4)
-    pipeline.create("fresh.m4a", b"fresh")
     phone = use(monkeypatch, "soniox", SONIOX)
+    pipeline.settings.budget = 30
+    pipeline.create("a.m4a", b"a")
+    pipeline.create("b.m4a", b"b")
+    assert pipeline.run() == pipeline.run() == 0
+    assert pipeline.stages() == {"a.m4a": "done", "b.m4a": "held"}
+    phone.assert_called_once()
+    month.return_value = "2030-02"
     assert pipeline.run() == 0
-    phone.assert_not_called()
-    assert pipeline.run("fresh.m4a") == 0
-    phone.assert_called_once()
-    pipeline.shift_start(11)
-    pipeline.create("other.m4a", b"other")
-    with pytest.raises(SystemExit, match="trial expired"):
-        pipeline.run("other.m4a")
-    phone.assert_called_once()
+    assert pipeline.stages() == {"a.m4a": "done", "b.m4a": "done"}
+    assert main.spent(pipeline.db, "2030-01") == main.spent(pipeline.db, "2030-02") == 30
+    assert main.spent(pipeline.db) == 60
+
+
+def test_paid_jobs_keep_their_month(pipeline, monkeypatch):
+    pipeline.activate()
+    month = main.this_month()
+    pipeline.settings.budget = 59
+    pipeline.create("a.m4a", b"a")
+    use(monkeypatch, "soniox", None).side_effect = providers.JobFailed("no")
+    pipeline.run()
+    assert pipeline.stages() == {"a.m4a": "failed"}
+    assert pipeline.run("a.m4a") == 0
+    assert pipeline.stages() == {"a.m4a": "held"}
+    assert main.spent(pipeline.db, month) == 30
+    # Jobs from before months were recorded count towards the month of activation.
+    with pipeline.db:
+        pipeline.db.execute("update jobs set data=json_remove(data,'$.month')")
+    assert main.spent(pipeline.db, month) == 30
+    assert main.spent(pipeline.db, "2030-01") == 0
 
 
 def test_soniox_resumes_after_unclear_submission(pipeline, monkeypatch):
@@ -368,8 +382,6 @@ def environment(tmp_path, **changes):
         "TRANSCRIPTION_STATE_DIR": str(tmp_path / "state"),
         "TRANSCRIPTION_ROUTES": json.dumps({".": "soniox/stt-async-v6"}),
         "TRANSCRIPTION_BUDGET_PAISE": "30000",
-        "TRANSCRIPTION_AUTO_HOURS": "72",
-        "TRANSCRIPTION_TRIAL_DAYS": "14",
     } | changes
 
 
@@ -384,7 +396,7 @@ def test_settings(tmp_path, monkeypatch):
     for name, value in [
         ("TRANSCRIPTION_ROUTES", '{".": "other/model"}'),
         ("TRANSCRIPTION_ROUTES", '{"../elsewhere": "soniox/m"}'),
-        ("TRANSCRIPTION_AUTO_HOURS", "999"),
+        ("TRANSCRIPTION_BUDGET_PAISE", "-1"),
         ("TRANSCRIPTS_DIR", str(tmp_path / "in")),
     ]:
         with monkeypatch.context() as patch:
