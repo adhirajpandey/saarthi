@@ -279,8 +279,8 @@ def excerpt(line, full):
         match = next(i for i, w in enumerate(words) if chr(1) in w)
         start = max(0, min(match - 12, len(words) - 25))
         end = min(start + 25, len(words))
-        # Long multibyte words can make even a short excerpt hard to scan.
-        while end - start > 1 and len(" ".join(words[start:end]).encode()) > 150:
+        # Long words can make even a short excerpt hard to scan.
+        while end - start > 1 and len(" ".join(words[start:end])) > 160:
             if match - start >= end - match:
                 start += 1
             else:
