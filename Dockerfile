@@ -44,3 +44,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN uv sync --frozen --no-dev --group transcription
+
+# A checkout may keep its files private to their owner. The recording job runs as another user.
+RUN chmod -R a+rX /app/scripts
