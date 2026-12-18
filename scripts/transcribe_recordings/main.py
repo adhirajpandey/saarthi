@@ -1,4 +1,4 @@
-"""Transcribe new recordings once, within a fixed budget and trial period."""
+"""Transcribe new recordings once, within a monthly budget."""
 
 import argparse
 import fcntl
@@ -18,7 +18,6 @@ from pathlib import Path
 
 from . import audio, library, providers
 
-DAY = 86400
 SETTLE_SECONDS = 120
 UNFINISHED = (".old", ".partial", ".part", ".tmp", ".inprogress")
 
@@ -28,9 +27,7 @@ class Settings:
     recordings: Path
     transcripts: Path
     routes: dict[Path, tuple[str, str]]
-    budget: int
-    auto_hours: float
-    trial_days: float
+    budget: int  # paise for each calendar month
     terms: list[str] = field(default_factory=list)
 
     @classmethod
@@ -54,14 +51,12 @@ class Settings:
             transcripts=Path(env["TRANSCRIPTS_DIR"]).resolve(),
             routes=routes,
             budget=int(env["TRANSCRIPTION_BUDGET_PAISE"]),
-            auto_hours=float(env["TRANSCRIPTION_AUTO_HOURS"]),
-            trial_days=float(env["TRANSCRIPTION_TRIAL_DAYS"]),
             terms=terms,
         )
         if settings.transcripts in {settings.recordings / folder for folder in routes}:
             raise SystemExit("transcripts need their own folder")
-        if not 0 <= settings.auto_hours <= settings.trial_days * 24 or settings.budget < 0:
-            raise SystemExit("invalid trial settings")
+        if settings.budget < 0:
+            raise SystemExit("invalid budget")
         return settings
 
 
@@ -123,8 +118,20 @@ def write(path, content):
     os.replace(stream.name, path)
 
 
-def spent(db):
-    return db.execute("select coalesce(sum(cost),0) from jobs").fetchone()[0]
+def this_month():
+    return f"{datetime.now():%Y-%m}"
+
+
+def spent(db, month=None):
+    """Add up the money reserved, in one month or in total."""
+    if not month:
+        return db.execute("select coalesce(sum(cost),0) from jobs").fetchone()[0]
+    # Jobs from before months were recorded belong to the month the job was activated.
+    return db.execute(
+        """select coalesce(sum(cost),0) from jobs where coalesce(json_extract(data,'$.month'),
+        (select strftime('%Y-%m',start,'unixepoch','localtime') from activation))=?""",
+        (month,),
+    ).fetchone()[0]
 
 
 def record(db, key, cost, state):
@@ -139,6 +146,7 @@ def status(db):
     return {
         "started": row and datetime.fromtimestamp(row[0]).astimezone().isoformat("T", "seconds"),
         "reserved_inr": spent(db) / 100,
+        "reserved_this_month_inr": spent(db, this_month()) / 100,
         "stages": Counter(state["stage"] for state, _ in jobs),
         "jobs": [
             {name: state[name] for name in shown if name in state} | {"reserved_inr": cost / 100}
@@ -149,7 +157,7 @@ def status(db):
 
 
 def activate(db, settings):
-    """Start the trial. Everything already in the library is left alone."""
+    """Start transcribing. Everything already in the library is left alone."""
     if db.execute("select 1 from activation").fetchone():
         return
     for path, relative, _ in inventory(settings):
@@ -160,12 +168,10 @@ def activate(db, settings):
         db.execute("insert into activation values(?)", (time.time(),))
 
 
-def process(db, folder, settings, key, state, deadline):
+def process(db, folder, settings, key, state):
     """Move one job as far as it can go, and save each step."""
 
     def save(**changes):
-        if changes.get("submitted") and time.time() >= deadline:
-            raise RuntimeError("trial expired")
         state.pop("error", None)
         state.update(changes)
         with db:
@@ -203,11 +209,9 @@ def process(db, folder, settings, key, state, deadline):
 
 def transcribe(db, folder, settings, filename=None):
     """Resume unfinished jobs, then start one for each new recording."""
-    activation = db.execute("select start from activation").fetchone()
-    if not activation:
+    if not db.execute("select 1 from activation").fetchone():
         raise SystemExit("activate first")
-    trial_end = activation[0] + settings.trial_days * DAY
-    deadline = trial_end if filename else activation[0] + settings.auto_hours * 3600
+    month = this_month()
     results = Counter()
     attempted = set()
 
@@ -219,7 +223,7 @@ def transcribe(db, folder, settings, filename=None):
         attempted.add(key)
         state.pop("error", None)
         try:
-            process(db, folder, settings, key, state, deadline)
+            process(db, folder, settings, key, state)
         except Exception as exc:
             state["error"] = f"{type(exc).__name__}: {exc}"[:200]
         with db:
@@ -232,9 +236,7 @@ def transcribe(db, folder, settings, filename=None):
     if not filename:
         for key, data in db.execute("select hash,data from jobs").fetchall():
             state = json.loads(data)
-            if state["stage"] == "received" or (
-                state["stage"] == "pending" and (state.get("submitted") or time.time() < deadline)
-            ):
+            if state["stage"] in ("pending", "received"):
                 dispatch(key, state)
 
     found = False
@@ -242,8 +244,6 @@ def transcribe(db, folder, settings, filename=None):
         # Recorders put narrow spaces in names, which nobody types.
         if filename and relative.split() != filename.split():
             continue
-        if not filename and time.time() >= deadline:
-            break
         found = True
         stat = path.stat()
         if time.time() - stat.st_mtime < SETTLE_SECONDS or not stat.st_size:
@@ -256,6 +256,7 @@ def transcribe(db, folder, settings, filename=None):
         row = db.execute("select cost,data from jobs where hash=?", (key,)).fetchone()
         paid, state = (row[0], json.loads(row[1])) if row else (0, {})
         stage = state.get("stage")
+        kept = {"path": relative, "month": state.get("month")}  # what was paid stays in its month
         if stage in ("pending", "received", "done", "review"):
             if filename and stage in ("pending", "received"):
                 dispatch(key, state)
@@ -264,9 +265,7 @@ def transcribe(db, folder, settings, filename=None):
             continue
         if stage in ("baseline", "invalid", "failed") and not filename:
             continue
-        if time.time() >= deadline:
-            raise SystemExit("trial expired")
-        if stage == "held" and spent(db) + state["needs"] > settings.budget:
+        if stage == "held" and spent(db, month) + state["needs"] > settings.budget:
             results["held"] += 1
             continue
         if not os.environ.get(providers.KEYS[provider]):
@@ -297,20 +296,22 @@ def transcribe(db, folder, settings, filename=None):
                 subprocess.TimeoutExpired,
             ) as exc:
                 reason = str(exc) if isinstance(exc, audio.InvalidAudio) else "unreadable audio"
-                record(db, key, paid, {"stage": "invalid", "path": relative, "error": reason})
+                record(db, key, paid, kept | {"stage": "invalid", "error": reason})
                 note(relative, f"invalid ({reason})")
                 continue
             if info["seconds"] > providers.MAX_SECONDS[provider]:
                 reason = f"longer than {provider} accepts"
-                record(db, key, paid, {"stage": "invalid", "path": relative, "error": reason})
+                record(db, key, paid, kept | {"stage": "invalid", "error": reason})
                 note(relative, f"invalid ({reason})")
                 continue
             cost = math.ceil(info["seconds"] / 60) * providers.RATES[provider]
-            if spent(db) + cost > settings.budget:
-                record(db, key, paid, {"stage": "held", "path": relative, "needs": cost})
+            if spent(db, month) + cost > settings.budget:
+                record(db, key, paid, kept | {"stage": "held", "needs": cost})
                 note(relative, "held")
                 continue
-            state = dict(info, path=relative, provider=provider, model=model, stage="pending")
+            state = dict(
+                info, path=relative, provider=provider, model=model, stage="pending", month=month
+            )
             wav.replace(folder / (key + ".wav"))
             record(db, key, paid + cost, state)
         dispatch(key, state)
@@ -319,7 +320,7 @@ def transcribe(db, folder, settings, filename=None):
     counts = ", ".join(f"{count} {name}" for name, count in results.items()) or "nothing new"
     print(
         f"{datetime.now().astimezone().isoformat(' ', 'seconds')} {counts}. "
-        f"Reserved ₹{spent(db) / 100:.2f} of ₹{settings.budget / 100:.2f}."
+        f"Reserved ₹{spent(db, month) / 100:.2f} of ₹{settings.budget / 100:.2f} for {month}."
     )
     return int(bool(results["errors"]))
 
@@ -327,7 +328,7 @@ def transcribe(db, folder, settings, filename=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("activate", help="start the trial and skip every existing recording")
+    commands.add_parser("activate", help="start transcribing and skip every existing recording")
     commands.add_parser("run", help="transcribe new recordings and resume unfinished ones")
     commands.add_parser("status", help="show jobs and the money reserved for them")
     commands.add_parser("file", help="transcribe one recording, old or new").add_argument(
