@@ -140,16 +140,18 @@ def render(raw, state):
         warning |= not 0 <= start <= end <= state["seconds"] + 1
         warning |= start - last > 15 or start < last - 2
         start = min(max(start, 0), state["seconds"])
-        # Soniox returns pieces of words. A piece without a leading space continues a word.
-        if (
-            rows
-            and state["provider"] == "soniox"
-            and original(start) - original(last) < 1.5
-            and (start - rows[-1][0] < 25 or not text[:1].isspace())
-        ):
-            rows[-1][1] += text
-        else:
-            rows.append([start, text])
+        if state["provider"] == "soniox" and rows:
+            # Soniox returns pieces of words. One without a leading space continues a word, and
+            # a closing mark can come after a pause, so it stays with the line it ends.
+            joined = not text[:1].isspace()
+            if joined and not text[0].isalnum():
+                rows[-1][1] += text
+                continue
+            if original(start) - original(last) < 1.5 and (joined or start - rows[-1][0] < 25):
+                rows[-1][1] += text
+                last = min(max(end, start), state["seconds"])
+                continue
+        rows.append([start, text])
         last = min(max(end, start), state["seconds"])
     rows = [(start, text.strip()) for start, text in rows if text.strip()]
     warning |= not rows or state["seconds"] - last > 15

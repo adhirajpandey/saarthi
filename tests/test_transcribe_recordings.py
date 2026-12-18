@@ -344,6 +344,21 @@ def test_soniox_words_are_never_split():
     assert lines[6:] == ["[00:00:26] two three", "", "[00:00:39] four"]
 
 
+def test_soniox_closing_mark_stays_with_its_line():
+    state = {
+        "cuts": [],
+        "seconds": 8,
+        "original_seconds": 8,
+        "provider": "soniox",
+        "model": "m",
+        "path": "a.m4a",
+    }
+    spoken = [(0, " Is it"), (4, "?"), (4.2, " Yes"), (4.5, "."), (4.6, " Good"), (4.7, "\u093e")]
+    tokens = [{"start_ms": t * 1000, "end_ms": t * 1000 + 100, "text": x} for t, x in spoken]
+    text, _ = audio.render({"tokens": tokens}, state)
+    assert text.splitlines()[4:] == ["[00:00:00] Is it?", "", "[00:00:04] Yes. Good\u093e"]
+
+
 def environment(tmp_path, **changes):
     (tmp_path / "in").mkdir(exist_ok=True)
     return {
