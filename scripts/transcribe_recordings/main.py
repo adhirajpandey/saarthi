@@ -327,16 +327,12 @@ def transcribe(db, folder, settings, filename=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser(
-        "activate", help="start the trial and skip every existing recording"
-    )
-    commands.add_parser(
-        "run", help="transcribe new recordings and resume unfinished ones"
-    )
+    commands.add_parser("activate", help="start the trial and skip every existing recording")
+    commands.add_parser("run", help="transcribe new recordings and resume unfinished ones")
     commands.add_parser("status", help="show jobs and the money reserved for them")
-    commands.add_parser(
-        "file", help="transcribe one recording, old or new"
-    ).add_argument("filename", help="path inside the recordings folder")
+    commands.add_parser("file", help="transcribe one recording, old or new").add_argument(
+        "filename", help="path inside the recordings folder"
+    )
     commands.add_parser("rebuild", help="refresh the local recording catalog")
     library.arguments(commands)
     args = parser.parse_args()

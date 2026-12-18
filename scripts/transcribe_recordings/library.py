@@ -7,15 +7,15 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import textwrap
 import unicodedata
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
-from difflib import SequenceMatcher
 from pathlib import Path
 
 from .audio import clock
 
-VERSION = 2
+VERSION = 3
 LOCAL = timezone(timedelta(hours=5, minutes=30))
 SCHEMA = """
 create table metadata(signature text);
@@ -23,10 +23,10 @@ create table recordings(path text primary key, fingerprint text, source text,
 started text, minutes real, office integer, status text, engine text, cost integer,
 transcript text, topic text, size integer, mtime integer);
 create table passages(recording text references recordings(path), time integer, text text);
-create virtual table search using fts5(text, content='passages',
+create virtual table search using fts5(text,
     tokenize="unicode61 categories 'L* N* Co Mn Mc'");
 create virtual table vocabulary using fts5vocab(search,'row');
-create table spellings(sound text, term text, primary key(sound,term));
+create table spellings(term text primary key, english text);
 """
 
 
@@ -88,9 +88,7 @@ def probe(path):
             possible = []
             for year in range(end.year - 1, end.year + 2):
                 try:
-                    possible.append(
-                        datetime.strptime(f"{year} {name[0]}", "%Y %d %b at %I_%M %p")
-                    )
+                    possible.append(datetime.strptime(f"{year} {name[0]}", "%Y %d %b at %I_%M %p"))
                 except ValueError:
                     continue
             if possible:
@@ -179,11 +177,11 @@ def rebuild(jobs, root, files, digest):
     path = root / "recordings.db"
     topics = root / "topics.json"
     metadata = json.loads(topics.read_text()) if topics.exists() else {}
+    mapping = root / "spellings.json"
+    spellings = json.loads(mapping.read_text()) if mapping.exists() else {}
     records = {
         k: (cost, json.loads(data))
-        for k, cost, data in jobs.execute(
-            "select hash,cost,data from jobs order by hash"
-        )
+        for k, cost, data in jobs.execute("select hash,cost,data from jobs order by hash")
     }
     hashes = {(p, s, m): k for p, s, m, k in jobs.execute("select * from files")}
 
@@ -199,21 +197,22 @@ def rebuild(jobs, root, files, digest):
     )
     signature = hashlib.sha256(
         json.dumps(
-            [VERSION, [key for _, key in audio], docs, metadata, records]
+            [VERSION, [key for _, key in audio], docs, metadata, spellings, records]
         ).encode()
     ).hexdigest()
-    cached = {}
-    if path.exists():
+    try:
         with closing(readonly(path)) as old:
-            if old.execute("select signature from metadata").fetchone() == (signature,):
-                print("Recordings unchanged")
-                return
             cached = {
                 (p, s, m): (k, t, d)
                 for p, s, m, k, t, d in old.execute(
                     "select path,size,mtime,fingerprint,started,minutes from recordings"
                 )
             }
+            if old.execute("select signature from metadata").fetchone() == (signature,):
+                print("Recordings unchanged")
+                return
+    except sqlite3.DatabaseError:
+        cached = {}
     with replacement(path) as db:
         db.executescript(SCHEMA)
         db.execute("insert into metadata values(?)", (signature,))
@@ -233,145 +232,68 @@ def rebuild(jobs, root, files, digest):
                 records.get(fingerprint, (None, {})),
                 seen,
             )
-        db.execute("insert into search(search) values('rebuild')")
+        db.execute("""update recordings set status='duplicate'
+            where transcript is null and fingerprint in
+            (select fingerprint from recordings where transcript is not null)""")
+        db.create_function("normalize", 1, normalize)
+        db.execute("insert into search(rowid,text) select rowid,normalize(text) from passages")
+        if not all(re.fullmatch("[a-z]+", v) for v in spellings.values()):
+            raise ValueError("expected lowercase English words in spellings.json")
         db.executemany(
             "insert into spellings values(?,?)",
-            ((sound(w), w) for (w,) in db.execute("select term from vocabulary")),
+            {normalize(k): v for k, v in spellings.items()}.items(),
         )
     print(f"Indexed {len(audio)} recordings")
 
 
-C = dict(
-    zip(
-        "कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसह",
-        "k kh g gh n ch ch j jh n t th d dh n t th d dh n p f b bh m y r l v sh sh s h".split(),
-    )
-)
-V = {
-    "ा": "a",
-    "ि": "i",
-    "ी": "i",
-    "ु": "u",
-    "ू": "u",
-    "ृ": "ri",
-    "े": "e",
-    "ै": "ai",
-    "ो": "o",
-    "ौ": "au",
-    "ॉ": "o",
-    "ॅ": "e",
-    "ं": "n",
-    "ँ": "n",
-    "ः": "",
-}
-I = {
-    "अ": "a",
-    "आ": "a",
-    "इ": "i",
-    "ई": "i",
-    "उ": "u",
-    "ऊ": "u",
-    "ऋ": "ri",
-    "ए": "e",
-    "ऐ": "ai",
-    "ओ": "o",
-    "औ": "au",
-    "ऑ": "o",
-    "ऍ": "e",
-}
+def normalize(text):
+    return unicodedata.normalize("NFC", text)
 
 
-def latin(w):
-    w = (
-        unicodedata.normalize("NFD", w)
-        .replace("फ़", "f")
-        .replace("ज़", "z")
-        .replace("़", "")
-    )
-    return "".join(C.get(c, V.get(c, I.get(c, "" if c == "्" else c))) for c in w)
-
-
-def sound(w):
-    w = latin(w.lower()).replace("ow", "o").replace("iew", "iyu")
-    for a, b in (
-        ("tion", "shn"),
-        ("sion", "shn"),
-        ("ck", "k"),
-        ("ph", "f"),
-        ("ch", "C"),
-        ("sh", "S"),
-        ("th", "t"),
-        ("dh", "d"),
-        ("bh", "b"),
-        ("gh", "g"),
-        ("kh", "k"),
-        ("jh", "j"),
-        ("ce", "se"),
-        ("ci", "si"),
-        ("cy", "si"),
-        ("ge", "je"),
-        ("gi", "ji"),
-        ("x", "ks"),
-        ("q", "k"),
-        ("c", "k"),
-        ("w", "v"),
-        ("z", "j"),
-    ):
-        w = w.replace(a, b)
-    first = w[:1] if w[:1] not in "aeiou" else "a"
-    w = first + re.sub("[aeiouyh]", "", w[1:])
-    return re.sub(r"(.)\1+", r"\1", w)
-
-
-def spelling(word):
-    w = latin(word.replace("ै", "a").replace("ाइ", "i"))
-    for old, new in (
-        ("tion", "shn"),
-        ("sion", "shn"),
-        ("iew", "iyu"),
-        ("ow", "o"),
-        ("w", "v"),
-        ("ck", "k"),
-        ("ce", "s"),
-        ("ge", "je"),
-        ("c", "k"),
-        ("ee", "i"),
-        ("ay", "e"),
-        ("base", "bes"),
-        ("line", "lin"),
-    ):
-        w = w.replace(old, new)
-    return w.removesuffix("e")
-
-
-def close_spelling(a, b):
-    # Keep repeated consonants and the stressed vowel before -tion.
-    if re.sub("[aeiouyh]", "", a) != re.sub("[aeiouyh]", "", b):
-        return False
-    if a.endswith("shn") and a[-4:-3] != b[-4:-3]:
-        return False
-    if a.endswith("i") != b.endswith("i"):
-        return False
-    return SequenceMatcher(None, *sorted((a, b))).ratio() >= 0.72
+def plural(word):
+    if re.search(r"[^aeiou]y$", word):
+        return word[:-1] + "ies"
+    return word + ("es" if word.endswith(("s", "x", "z", "ch", "sh")) else "s")
 
 
 def alternatives(db, word):
-    if len(word) < 3 or not (word.isascii() or re.fullmatch("[\u0900-\u0963]+", word)):
-        return []
-    match = spelling(word)
-    return [
-        term
-        for (term,) in db.execute(
-            "select term from spellings where sound=?", (sound(word),)
-        )
-        if word.isascii() != term.isascii() and close_spelling(match, spelling(term))
-    ]
+    aliases = dict(db.execute("select term,english from spellings"))
+    base = aliases.get(word, word)
+    if base in {"new", "news"} or not re.fullmatch("[a-z]{3,}", base):
+        forms = {base}
+    else:
+        forms = {base, plural(base)}
+        for candidate in (base[:-1], base[:-2], base[:-3] + "y"):
+            if len(candidate) >= 3 and plural(candidate) == base:
+                forms.add(candidate)
+    terms = {k for k, v in aliases.items() if v in forms}
+    for form in forms:
+        if db.execute("select 1 from vocabulary where term=?", (form,)).fetchone():
+            terms.add(form)
+    return sorted(terms - {word})
+
+
+def excerpt(line, full):
+    words = line.split()
+    if not full:
+        match = next(i for i, w in enumerate(words) if chr(1) in w)
+        start = max(0, min(match - 12, len(words) - 25))
+        end = min(start + 25, len(words))
+        # Long multibyte words can make even a short excerpt hard to scan.
+        while end - start > 1 and len(" ".join(words[start:end]).encode()) > 150:
+            if match - start >= end - match:
+                start += 1
+            else:
+                end -= 1
+        words = (["…"] if start else []) + words[start:end] + (["…"] if end < len(words) else [])
+    return " ".join(words).replace(chr(1), "").replace(chr(2), "")
 
 
 def arguments(commands):
     for name in ("list", "search"):
         parser = commands.add_parser(name)
         if name == "search":
+            parser.add_argument("--full", action="store_true")
             parser.add_argument("words", nargs="+")
         parser.add_argument("--from", dest="since", type=date.fromisoformat)
         parser.add_argument("--to", type=date.fromisoformat)
@@ -402,7 +324,10 @@ def query(args, root):
 
         def summary(row):
             length = f"{row['minutes']:.1f} min" if row["minutes"] else "? min"
-            return f"{row['started']} {row['source']} {length} · {row['topic'] or row['path']}"
+            topic = row["topic"] or row["path"]
+            if args.action == "search" and not args.full:
+                topic = textwrap.shorten(topic, width=68, placeholder="…")
+            return f"{row['started']} {row['source']} {length} · {topic}"
 
         if args.action == "list":
             for row in db.execute(
@@ -410,21 +335,21 @@ def query(args, root):
             ):
                 print(summary(row), row["status"])
             return 0
-        words = re.findall(r"[a-z0-9\u0900-\u0963]+", " ".join(args.words).lower())
+        words = re.findall(r"[a-z0-9\u0900-\u0963]+", normalize(" ".join(args.words).lower()))
         if not words:
             raise SystemExit("Enter a search word")
         groups = [[w, *alternatives(db, w)] for w in words]
         hits = set()
+        results = {}
         sql = f"""select r.*,p.rowid as id,p.time,highlight(search,0,char(1),char(2)) as line
-            from search join passages p on search.rowid=p.rowid join recordings r on r.path=p.recording
+            from search join passages p on search.rowid=p.rowid
+            join recordings r on r.path=p.recording
             where search match ? and {scope} order by started,p.time"""
         for expanded in (False, True):
             if expanded and all(len(g) == 1 for g in groups):
                 break
             expr = " AND ".join(
-                "("
-                + " OR ".join('"' + term + '"' for term in (g if expanded else g[:1]))
-                + ")"
+                "(" + " OR ".join('"' + term + '"' for term in (g if expanded else g[:1])) + ")"
                 for g in groups
             )
             for row in db.execute(sql, [expr, *params]):
@@ -432,18 +357,30 @@ def query(args, root):
                     continue
                 hits.add(row["id"])
                 line = row["line"]
-                matched = sorted(
-                    set(re.findall("\x01(.*?)\x02", line.lower())) - set(words)
-                )
-                label = f" [sounds like: {', '.join(matched)}]" if expanded else ""
-                print(
-                    summary(row),
-                    clock(row["time"]) + label,
-                    " ".join(line.replace("\x01", "").replace("\x02", "").split()),
-                )
+                matched = sorted(set(re.findall("\x01(.*?)\x02", line.lower())) - set(words))
+                label = f" [{', '.join(matched)}]" if expanded else ""
+                results.setdefault(row["path"], []).append((row, label))
+        groups = list(results.values())
+        if args.full:
+            groups.sort(key=lambda rows: rows[0][0]["started"])
+        else:
+            groups.sort(key=len, reverse=True)
+        for rows in groups if args.full else groups[:10]:
+            count = len(rows)
+            print(summary(rows[0][0]), f"· {count} match" + ("es" if count != 1 else ""))
+            for row, label in rows if args.full else rows[:3]:
+                print("  " + clock(row["time"]) + label, excerpt(row["line"], args.full))
+            if not args.full and len(rows) > 3:
+                print(f"  {len(rows) - 3} more passages not shown")
+        if not args.full and len(groups) > 10:
+            print(
+                f"{len(groups) - 10} more recordings not shown "
+                f"({sum(map(len, groups[10:]))} passages)"
+            )
         if not hits:
             count = db.execute(
-                f"select count(*) from recordings where {where} and transcript is null",
+                f"select count(*) from recordings where {where} and transcript is null "
+                "and status!='duplicate'",
                 params,
             ).fetchone()[0]
             print(f"No matches. {count} recordings in range have no transcript.")
