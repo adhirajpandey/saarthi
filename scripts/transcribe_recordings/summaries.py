@@ -25,7 +25,7 @@ TITLE = re.compile(r"# (\S[^\n]*)")
 BRACKETS = re.compile(r"\[[^\[\]\n]*\d:\d[^\[\]\n]*\]")
 TIME = re.compile(r"\d+(?::\d{1,2}){1,2}")
 ACCOUNT_ERROR = re.compile(
-    r"\b(?:quota|rate.limit|usage.limit|hit (?:your|the) limit|limit reached|"
+    r"\b(?:quota|rate.limit|usage.limit|hit (?:your|the) (?:[\w-]+ )?limit|limit reached|"
     r"limit exceeded|not logged in|log[ -]?in|sign[ -]?in|signed out|"
     r"unauthenticated|authentication (?:failed|required)|unauthorized)\b",
     re.I,
@@ -156,6 +156,8 @@ def ask(command, system, body, stop):
             stop.set()
             raise AccountUnavailable
         raise ValueError("model command returned an error or an invalid JSON reply")
+    if reply.get("stop_reason") not in (None, "end_turn"):
+        raise ValueError("model reply was cut off")
     text = result.strip()
     if not TITLE.fullmatch(text.partition("\n")[0]):
         if ACCOUNT_ERROR.search(text):
@@ -165,7 +167,9 @@ def ask(command, system, body, stop):
     return text
 
 
-def write_summary(target, fields, text):
+def write_summary(folder, target, fields, text):
+    if not target.parent.resolve().is_relative_to(folder):
+        raise ValueError("a link leads out of the summaries folder")
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(
         dir=target.parent, mode="w", encoding="utf-8", delete=False
@@ -182,7 +186,7 @@ def write_summary(target, fields, text):
             temporary.unlink(missing_ok=True)
 
 
-def summarize(job, command, prompts, writer, people, stop):
+def summarize(job, folder, command, prompts, writer, people, stop):
     recording, lines, fields, target = job
     minutes = recording["minutes"]
     facts = [
@@ -206,7 +210,7 @@ def summarize(job, command, prompts, writer, people, stop):
             return None
         text = tidy(final, sorted({t for t, _ in lines}))
         fields.update(written_by=writer, written_on=date.today().isoformat())
-        write_summary(target, fields, text)
+        write_summary(folder, target, fields, text)
     except AccountUnavailable:
         return None
     except OSError:
@@ -312,7 +316,8 @@ def run(db, folder, args, env):
                 fields["recorded_at_the_same_time"] = same
             fields["transcript"] = digest
             pending.append(pool.submit(
-                summarize, (row, lines, fields, target), command, prompts, writer, people, stop
+                summarize, (row, lines, fields, target), folder, command, prompts, writer, people,
+                stop,
             ))
             if len(pending) == args.workers:
                 error = pending.pop(0).result()
@@ -345,8 +350,10 @@ def main():
     env = os.environ
     try:
         Path(env["RECORDINGS_DIR"]).resolve(strict=True)
-        transcripts = Path(env["TRANSCRIPTS_DIR"])
+        transcripts = Path(env["TRANSCRIPTS_DIR"]).resolve()
         folder = Path(env["SUMMARIES_DIR"]).resolve()
+        if folder.is_relative_to(transcripts) or transcripts.is_relative_to(folder):
+            raise ValueError("summaries need their own folder, apart from the transcripts")
         with closing(readonly(transcripts / "recordings.db")) as db:
             db.row_factory = sqlite3.Row
             if args.dry_run:

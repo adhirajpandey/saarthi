@@ -180,15 +180,14 @@ def add_summary(db, recording, content):
         # The writer and the prototype read Markdown with universal newlines.
         text = content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         fields, title, body = summaries.parse_summary(text, recording)
+        lines = summaries.transcript_lines(db, recording)
+        db.execute(
+            "insert into summaries values(?,?,?,?,?,?,?)",
+            (recording, title, body, fields.get("place"), fields["written_by"],
+             fields["written_on"], fields["transcript"] != summaries.transcript_hash(lines)),
+        )
     except ValueError:
         print(f"Skipping broken summary for {recording}", file=sys.stderr)
-        return
-    lines = summaries.transcript_lines(db, recording)
-    db.execute(
-        "insert into summaries values(?,?,?,?,?,?,?)",
-        (recording, title, body, fields.get("place"), fields["written_by"], fields["written_on"],
-         fields["transcript"] != summaries.transcript_hash(lines)),
-    )
 
 
 def rebuild(jobs, root, files, digest, summaries_dir=None):
@@ -198,10 +197,6 @@ def rebuild(jobs, root, files, digest, summaries_dir=None):
     path = root / "recordings.db"
     topics = root / "topics.json"
     metadata = json.loads(topics.read_text()) if topics.exists() else {}
-    metadata = {
-        name: {key: value for key, value in entry.items() if key in ("office", "parts")}
-        for name, entry in metadata.items()
-    }
     mapping = root / "spellings.json"
     spellings = json.loads(mapping.read_text()) if mapping.exists() else {}
     records = {
@@ -354,9 +349,9 @@ def query(args, root):
     with closing(readonly(root / "recordings.db")) as db:
         db.row_factory = sqlite3.Row
         if args.action == "show":
-            row = db.execute(
-                "select text,out_of_date from summaries where recording=?", (args.path,)
-            ).fetchone()
+            # Recorders put narrow spaces in names, which nobody types.
+            rows = db.execute("select * from summaries")
+            row = next((r for r in rows if r["recording"].split() == args.path.split()), None)
             if row is None:
                 print("No summary for that recording.", file=sys.stderr)
                 return 1

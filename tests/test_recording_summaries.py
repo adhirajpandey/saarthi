@@ -41,16 +41,18 @@ with open(os.environ['FAKE_MODEL_CALLS'], 'a') as log:
     print('check' if checking else 'write', file=log)
 mode = os.environ.get('FAKE_MODEL_MODE')
 if mode == 'quota':
-    print(json.dumps({'is_error': True, 'result': "You've hit your limit"}))
+    print(json.dumps({'is_error': True, 'result': "You've hit your weekly limit"}))
     sys.exit(1)
 if mode == 'signed-out':
     sys.exit('Not logged in. Please run /login.')
 if checking and mode == 'bad-check' and 'Decision' in body:
     print(json.dumps({'result': 'The draft has no title.'}))
+elif checking and mode == 'cut-off' and 'Decision' in body:
+    print(json.dumps({'result': '# Half a', 'stop_reason': 'max_tokens'}))
 else:
     title = 'Checked decision' if 'Decision' in body else 'Earlier summary'
     text = f'# {title}\\n\\nA point [1:08] and [00:00:02].' if checking else '# Draft'
-    print(json.dumps({'result': text}))
+    print(json.dumps({'result': text, 'stop_reason': 'end_turn'}))
 """)
     calls = tmp_path / "calls"
     for key, value in {
@@ -110,17 +112,22 @@ def test_new_current_and_changed_transcript(summary_job, monkeypatch):
     assert calls.read_text().splitlines() == ["write", "check"] * 2
 
 
-def test_failed_check_keeps_previous_summary_and_continues(summary_job, monkeypatch):
+@pytest.mark.parametrize(
+    "mode, reason", [("bad-check", "must start with a Markdown title"), ("cut-off", "cut off")]
+)
+def test_failed_check_keeps_previous_summary_and_continues(
+    summary_job, monkeypatch, mode, reason
+):
     cli, folder, catalog, calls = summary_job
     assert cli("--only", "nested").returncode == 0
     target = folder / "nested/new.md"
     earlier = target.read_bytes()
     with sqlite3.connect(catalog) as db:
         db.execute("update passages set text='Another Decision' where time=64")
-    monkeypatch.setenv("FAKE_MODEL_MODE", "bad-check")
+    monkeypatch.setenv("FAKE_MODEL_MODE", mode)
     result = cli()
     assert result.returncode == 1
-    assert "must start with a Markdown title" in result.stderr
+    assert reason in result.stderr
     assert target.read_bytes() == earlier
     assert (folder / "old.md").exists()
     assert calls.read_text().splitlines() == ["write", "check"] * 3
@@ -179,3 +186,22 @@ def test_summary_run_lock(summary_job):
     assert result.returncode == 1
     assert result.stderr.strip() == "another summary run is active"
     assert not calls.exists()
+
+
+def test_summaries_stay_in_their_own_folder(summary_job, monkeypatch, tmp_path):
+    cli, folder, catalog, calls = summary_job
+    transcripts = catalog.parent
+    for shared in (transcripts, transcripts / "summaries", tmp_path):
+        monkeypatch.setenv("SUMMARIES_DIR", str(shared))
+        result = cli()
+        assert result.returncode == 1
+        assert "apart from the transcripts" in result.stderr
+    assert not calls.exists()
+
+    monkeypatch.setenv("SUMMARIES_DIR", str(folder))
+    folder.mkdir()
+    (folder / "nested").symlink_to(transcripts)
+    result = cli("--only", "nested")
+    assert result.returncode == 1
+    assert "out of the summaries folder" in result.stderr
+    assert not (transcripts / "new.md").exists()

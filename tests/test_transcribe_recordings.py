@@ -592,7 +592,15 @@ def test_catalog_summaries(tmp_path, monkeypatch, capsys):
     head = "".join(f"{key}: {json.dumps(value)}\n" for key, value in fields.items())
     summary = f"---\n{head}---\n# Lighting decisions\n\nThe lamps were moved.\n"
     target.write_text(summary)
+    # Recorders put a narrow space in some names.
+    (root / "at\u202fnight.m4a").write_bytes(b"third")
+    (out / "at\u202fnight.md").write_text("[00:00:04] Lamp speech\n")
+    (folder / "at\u202fnight.md").write_text(
+        summary.replace('"one.m4a"', '"at\u202fnight.m4a"').replace("Lighting", "Night")
+        .replace('"Studio"', '"Garage"').replace("lamps", "doors")
+    )
     assert "Indexed" in cli("rebuild").out
+    assert cli("show", "at night.m4a").out.startswith("# Night decisions")
     assert "unchanged" in cli("rebuild").out
     assert "Lighting decisions" in cli("list").out
     assert "two.m4a" not in cli("list", "--place", "studio").out
@@ -624,6 +632,8 @@ def test_catalog_summaries(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("SUMMARIES_DIR", str(custom))
     cli("rebuild")
     assert "Fixtures decisions" in cli("list").out
+    (custom / target.name).write_text(summary.replace("Fake model", "\\ud800"))
+    assert "Skipping broken summary for one.m4a" in cli("rebuild").err
     (custom / target.name).write_text("invalid")
     assert "Skipping broken summary for one.m4a" in cli("rebuild").err
     assert "one.m4a" in cli("list").out
