@@ -25,6 +25,10 @@ class JobFailed(RuntimeError):
     """The provider accepted the job and then gave up on it."""
 
 
+class OutOfCredit(RuntimeError):
+    """The provider wants more credit or a higher spending limit, so try again later."""
+
+
 def request(method, url, **kwargs):
     if not url.startswith("https://"):
         raise ValueError("invalid endpoint")
@@ -115,20 +119,29 @@ def soniox(audio, state, save, terms):
         if job["status"] == "completed":
             return soniox_api("GET", path + "/transcript").json()
         if job["status"] in ("error", "failed"):
-            raise JobFailed(job.get("error_type"))
+            reason = job.get("error_type")
+            if str(reason).endswith(("_balance_exhausted", "_budget_exhausted")):
+                # Forget the refused job but keep the upload, so the next run submits it again.
+                soniox_delete(path)
+                save(job=None, submitted=False)
+                raise OutOfCredit(reason)
+            raise JobFailed(reason)
         time.sleep(POLL_SECONDS)
+
+
+def soniox_delete(path):
+    try:
+        soniox_api("DELETE", path)
+    except RequestError as exc:
+        if exc.status != 404:
+            raise
 
 
 def soniox_cleanup(state):
     """Delete our copies. Otherwise Soniox keeps them for 30 days."""
     for kind, item in (("transcriptions", state.get("job")), ("files", state.get("file"))):
-        if not item:
-            continue
-        try:
-            soniox_api("DELETE", f"{kind}/{item}")
-        except RequestError as exc:
-            if exc.status != 404:
-                raise
+        if item:
+            soniox_delete(f"{kind}/{item}")
 
 
 def sarvam_api(method, path, **kwargs):
