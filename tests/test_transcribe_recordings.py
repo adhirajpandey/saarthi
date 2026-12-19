@@ -239,6 +239,37 @@ def test_soniox_refusal_is_retried(pipeline, monkeypatch):
     assert main.spent(pipeline.db) == 30
 
 
+@pytest.mark.parametrize(
+    "reason, deleted, error",
+    [
+        ("organization_monthly_budget_exhausted", None, "OutOfCredit: organization_monthly"),
+        ("organization_balance_exhausted", None, "OutOfCredit: organization_balance"),
+        ("project_monthly_budget_exhausted", TimeoutError("lost"), "TimeoutError: lost"),
+    ],
+)
+def test_soniox_job_waits_for_credit(pipeline, monkeypatch, reason, deleted, error):
+    pipeline.activate()
+    pipeline.create("new.m4a", b"audio")
+    refused = {"status": "error", "error_type": reason}
+    api = Mock(side_effect=[reply({"id": "file"}), reply({"id": "a"}), reply(refused), deleted])
+    monkeypatch.setattr(providers, "soniox_api", api)
+    assert pipeline.run() == 1
+    assert api.call_args.args == ("DELETE", "transcriptions/a")
+    assert pipeline.stages() == {"new.m4a": "pending"}
+    assert main.status(pipeline.db)["jobs"][0]["error"].startswith(error)
+    api.side_effect = [
+        reply({"id": "b"}),
+        reply({"status": "completed"}),
+        reply(SONIOX),
+        None,
+        None,
+    ]
+    assert pipeline.run() == 0
+    assert pipeline.stages() == {"new.m4a": "done"}
+    assert sum(call.args == ("POST", "files") for call in api.call_args_list) == 1
+    assert main.spent(pipeline.db) == 30
+
+
 def test_soniox_failed_job_is_not_polled_again(pipeline, monkeypatch):
     pipeline.activate()
     pipeline.create("new.m4a", b"audio")
