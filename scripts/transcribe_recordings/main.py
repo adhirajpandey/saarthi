@@ -29,6 +29,7 @@ class Settings:
     routes: dict[Path, tuple[str, str]]
     budget: int  # paise for each calendar month
     terms: list[str] = field(default_factory=list)
+    monthly_budgets: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def load(cls):
@@ -46,12 +47,27 @@ class Settings:
         if env.get("TRANSCRIPTION_TERMS_FILE"):
             lines = Path(env["TRANSCRIPTION_TERMS_FILE"]).read_text().splitlines()
             terms = [line.strip() for line in lines if line.strip()]
+        try:
+            monthly_budgets = json.loads(env.get("TRANSCRIPTION_MONTHLY_BUDGETS_PAISE", "{}"))
+            if not isinstance(monthly_budgets, dict):
+                raise ValueError
+            for month, budget in monthly_budgets.items():
+                if (
+                    len(month) != 7
+                    or datetime.strptime(month, "%Y-%m").strftime("%Y-%m") != month
+                    or type(budget) is not int
+                    or budget < 0
+                ):
+                    raise ValueError
+        except ValueError:
+            raise SystemExit("invalid TRANSCRIPTION_MONTHLY_BUDGETS_PAISE") from None
         settings = cls(
             recordings=Path(env["RECORDINGS_DIR"]).resolve(strict=True),
             transcripts=Path(env["TRANSCRIPTS_DIR"]).resolve(),
             routes=routes,
             budget=int(env["TRANSCRIPTION_BUDGET_PAISE"]),
             terms=terms,
+            monthly_budgets=monthly_budgets,
         )
         if settings.transcripts in {settings.recordings / folder for folder in routes}:
             raise SystemExit("transcripts need their own folder")
@@ -212,6 +228,7 @@ def transcribe(db, folder, settings, filename=None):
     if not db.execute("select 1 from activation").fetchone():
         raise SystemExit("activate first")
     month = this_month()
+    budget = settings.monthly_budgets.get(month, settings.budget)
     results = Counter()
     attempted = set()
 
@@ -265,7 +282,7 @@ def transcribe(db, folder, settings, filename=None):
             continue
         if stage in ("baseline", "invalid", "failed") and not filename:
             continue
-        if stage == "held" and spent(db, month) + state["needs"] > settings.budget:
+        if stage == "held" and spent(db, month) + state["needs"] > budget:
             results["held"] += 1
             continue
         if not os.environ.get(providers.KEYS[provider]):
@@ -305,7 +322,7 @@ def transcribe(db, folder, settings, filename=None):
                 note(relative, f"invalid ({reason})")
                 continue
             cost = math.ceil(info["seconds"] / 60) * providers.RATES[provider]
-            if spent(db, month) + cost > settings.budget:
+            if spent(db, month) + cost > budget:
                 record(db, key, paid, kept | {"stage": "held", "needs": cost})
                 note(relative, "held")
                 continue
@@ -320,7 +337,7 @@ def transcribe(db, folder, settings, filename=None):
     counts = ", ".join(f"{count} {name}" for name, count in results.items()) or "nothing new"
     print(
         f"{datetime.now().astimezone().isoformat(' ', 'seconds')} {counts}. "
-        f"Reserved ₹{spent(db, month) / 100:.2f} of ₹{settings.budget / 100:.2f} for {month}."
+        f"Reserved ₹{spent(db, month) / 100:.2f} of ₹{budget / 100:.2f} for {month}."
     )
     return int(bool(results["errors"]))
 

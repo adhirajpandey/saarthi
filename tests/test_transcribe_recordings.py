@@ -152,6 +152,28 @@ def test_budget_starts_again_each_month(pipeline, monkeypatch):
     assert main.spent(pipeline.db) == 60
 
 
+def test_monthly_budget_override(pipeline, monkeypatch, capsys):
+    month = Mock(return_value="2030-01")
+    monkeypatch.setattr(main, "this_month", month)
+    pipeline.activate()
+    use(monkeypatch, "soniox", SONIOX)
+    pipeline.settings.budget = 30
+    pipeline.settings.monthly_budgets = {"2030-01": 0, "2030-02": 60}
+    for name in ("a", "b", "c", "d"):
+        pipeline.create(f"{name}.m4a", name.encode())
+    assert pipeline.run() == 0
+    assert set(pipeline.stages().values()) == {"held"}
+    assert "of ₹0.00 for 2030-01" in capsys.readouterr().out
+    month.return_value = "2030-02"
+    assert pipeline.run() == 0
+    assert main.spent(pipeline.db, "2030-02") == 60
+    assert "of ₹0.60 for 2030-02" in capsys.readouterr().out
+    month.return_value = "2030-03"
+    assert pipeline.run() == 0
+    assert main.spent(pipeline.db, "2030-03") == 30
+    assert "of ₹0.30 for 2030-03" in capsys.readouterr().out
+
+
 def test_paid_jobs_keep_their_month(pipeline, monkeypatch):
     pipeline.activate()
     month = main.this_month()
@@ -388,15 +410,22 @@ def environment(tmp_path, **changes):
 def test_settings(tmp_path, monkeypatch):
     terms = tmp_path / "terms.txt"
     terms.write_text("First\n\n Second \n")
-    for name, value in environment(tmp_path, TRANSCRIPTION_TERMS_FILE=str(terms)).items():
+    for name, value in environment(
+        tmp_path, TRANSCRIPTION_TERMS_FILE=str(terms),
+        TRANSCRIPTION_MONTHLY_BUDGETS_PAISE='{"2030-01": 250000}',
+    ).items():
         monkeypatch.setenv(name, value)
     settings = main.Settings.load()
     assert settings.routes == {Path("."): ("soniox", "stt-async-v6")}
     assert settings.terms == ["First", "Second"]
+    assert settings.monthly_budgets == {"2030-01": 250000}
     for name, value in [
         ("TRANSCRIPTION_ROUTES", '{".": "other/model"}'),
         ("TRANSCRIPTION_ROUTES", '{"../elsewhere": "soniox/m"}'),
         ("TRANSCRIPTION_BUDGET_PAISE", "-1"),
+        ("TRANSCRIPTION_MONTHLY_BUDGETS_PAISE", '{"2030-13": 1}'),
+        ("TRANSCRIPTION_MONTHLY_BUDGETS_PAISE", '{"2030-01": true}'),
+        ("TRANSCRIPTION_MONTHLY_BUDGETS_PAISE", '{"2030-01": -1}'),
         ("TRANSCRIPTS_DIR", str(tmp_path / "in")),
     ]:
         with monkeypatch.context() as patch:
