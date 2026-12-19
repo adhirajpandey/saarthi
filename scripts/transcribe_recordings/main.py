@@ -158,7 +158,7 @@ def record(db, key, cost, state):
 def status(db):
     row = db.execute("select start from activation").fetchone()
     jobs = [(json.loads(data), cost) for cost, data in db.execute("select cost,data from jobs")]
-    shown = ("path", "stage", "provider", "model", "job", "error")
+    shown = ("path", "stage", "provider", "model", "key", "job", "error")
     return {
         "started": row and datetime.fromtimestamp(row[0]).astimezone().isoformat("T", "seconds"),
         "reserved_inr": spent(db) / 100,

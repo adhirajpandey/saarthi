@@ -49,7 +49,7 @@ class Pipeline:
 @pytest.fixture
 def pipeline(tmp_path, monkeypatch):
     monkeypatch.setenv("SONIOX_API_KEY", "test")
-    monkeypatch.setenv("SARVAM_API_KEY", "test")
+    monkeypatch.setenv("SARVAM_API_KEYS", '{"one": "first", "two": "second"}')
     monkeypatch.setattr(providers.time, "sleep", Mock())
     monkeypatch.setattr(providers.httpx, "request", Mock(side_effect=AssertionError))
 
@@ -317,11 +317,78 @@ def test_sarvam_resumes_the_same_job(pipeline, monkeypatch):
     assert pipeline.run() == 0
     assert "[00:00:01] hello" in (pipeline.out / WATCH / "a.md").read_text()
     assert storage.call_count == 2
-    assert sum(call.args == ("POST", "/a/start") for call in api.call_args_list) == 1
+    assert sum(call.args == ("first", "POST", "/a/start") for call in api.call_args_list) == 1
     parameters = api.call_args_list[0].kwargs["json"]["job_parameters"]
     assert parameters["model"] == "saaras:v4"
     assert parameters["mode"] == "codemix"
     assert len(parameters["keyterms"]) == 50
+    assert main.spent(pipeline.db) == 65
+
+
+@pytest.mark.parametrize("status", [402, 403])
+def test_sarvam_uses_the_next_key(pipeline, monkeypatch, status, capsys):
+    pipeline.activate()
+    pipeline.create(WATCH / "a.m4a", b"a")
+    api = Mock(side_effect=[providers.RequestError(status), {"job_id": "a"}, TimeoutError()])
+    monkeypatch.setattr(providers, "sarvam_api", api)
+    assert pipeline.run() == 1
+    # The next run stays on the key that made the job, even if the first one has credit again.
+    api.side_effect = [TimeoutError()]
+    assert pipeline.run() == 1
+    assert [call.args[:2] for call in api.call_args_list] == [
+        ("first", "POST"), ("second", "POST"), ("second", "POST"), ("second", "POST"),
+    ]
+    assert main.status(pipeline.db)["jobs"][0]["key"] == "two"
+    output = capsys.readouterr().out
+    assert f"one: HTTP {status}" in output
+    assert "first" not in output and "second" not in output
+    assert main.spent(pipeline.db) == 65
+
+
+def test_sarvam_waits_when_no_key_has_credit(pipeline, monkeypatch):
+    pipeline.activate()
+    pipeline.create(WATCH / "a.m4a", b"a")
+    api = Mock(side_effect=providers.RequestError(402))
+    monkeypatch.setattr(providers, "sarvam_api", api)
+    assert pipeline.run() == 1
+    job = main.status(pipeline.db)["jobs"][0]
+    assert job["stage"] == "pending"
+    assert "no Sarvam key has credit" in job["error"]
+    assert api.call_count == 2
+    api.side_effect = providers.RequestError(429)  # busy, so another key is not the answer
+    assert pipeline.run() == 1
+    assert api.call_count == 3
+
+
+def test_sarvam_start_refused_for_credit(pipeline, monkeypatch):
+    keys = {"one": "first", "two": "second", "three": "third"}
+    monkeypatch.setenv("SARVAM_API_KEYS", json.dumps(keys))
+    pipeline.activate()
+    pipeline.create(WATCH / "a.m4a", b"a")
+    links = {"upload_urls": {"audio.wav": {"file_url": "https://storage"}}}
+    started = []
+
+    def api(key, method, path, **kwargs):
+        """Every key creates jobs, but only the third has enough credit to start one."""
+        if path == "/upload-files":
+            return links
+        if path.endswith("/start"):
+            started.append(key)
+            if key != "third":
+                raise providers.RequestError(402)
+            return {}
+        if method == "POST":
+            return {"job_id": "job-" + key}
+        if key in started:
+            raise TimeoutError
+        return {"job_state": "Accepted"}
+
+    monkeypatch.setattr(providers, "sarvam_api", api)
+    monkeypatch.setattr(providers, "request", Mock())
+    for _ in range(4):
+        assert pipeline.run() == 1
+    assert started == ["first", "second", "third"]
+    assert main.status(pipeline.db)["jobs"][0]["key"] == "three"
     assert main.spent(pipeline.db) == 65
 
 
