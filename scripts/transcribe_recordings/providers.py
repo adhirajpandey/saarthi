@@ -168,9 +168,13 @@ def sarvam(audio, state, save, terms):
         }
         if terms:  # the API takes 50 terms of up to 64 characters
             params["keyterms"] = [term for term in terms if len(term) <= 64][:50]
-        for label, key in keys.items():
+        labels = list(keys)
+        if state.get("key") in keys:  # it refused to start this recording, so try it last
+            after = labels.index(state["key"]) + 1
+            labels = labels[after:] + labels[:after]
+        for label in labels:
             try:
-                job = sarvam_api(key, "POST", "", json={"job_parameters": params})["job_id"]
+                job = sarvam_api(keys[label], "POST", "", json={"job_parameters": params})["job_id"]
             except RequestError as exc:
                 if exc.status not in (402, 403):  # out of credit, or not a valid key
                     raise

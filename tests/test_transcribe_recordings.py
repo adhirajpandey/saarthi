@@ -361,20 +361,34 @@ def test_sarvam_waits_when_no_key_has_credit(pipeline, monkeypatch):
 
 
 def test_sarvam_start_refused_for_credit(pipeline, monkeypatch):
+    keys = {"one": "first", "two": "second", "three": "third"}
+    monkeypatch.setenv("SARVAM_API_KEYS", json.dumps(keys))
     pipeline.activate()
     pipeline.create(WATCH / "a.m4a", b"a")
     links = {"upload_urls": {"audio.wav": {"file_url": "https://storage"}}}
-    accepted = {"job_state": "Accepted"}
-    empty = providers.RequestError(402)
-    api = Mock(side_effect=[{"job_id": "a"}, links, accepted, empty])
+    started = []
+
+    def api(key, method, path, **kwargs):
+        """Every key creates jobs, but only the third has enough credit to start one."""
+        if path == "/upload-files":
+            return links
+        if path.endswith("/start"):
+            started.append(key)
+            if key != "third":
+                raise providers.RequestError(402)
+            return {}
+        if method == "POST":
+            return {"job_id": "job-" + key}
+        if key in started:
+            raise TimeoutError
+        return {"job_state": "Accepted"}
+
     monkeypatch.setattr(providers, "sarvam_api", api)
-    storage = Mock()
-    monkeypatch.setattr(providers, "request", storage)
-    assert pipeline.run() == 1
-    api.side_effect = [empty, {"job_id": "b"}, links, accepted, {}, TimeoutError()]
-    assert pipeline.run() == 1
-    assert ("second", "POST", "/b/start") in [call.args for call in api.call_args_list]
-    assert storage.call_count == 2
+    monkeypatch.setattr(providers, "request", Mock())
+    for _ in range(4):
+        assert pipeline.run() == 1
+    assert started == ["first", "second", "third"]
+    assert main.status(pipeline.db)["jobs"][0]["key"] == "three"
     assert main.spent(pipeline.db) == 65
 
 
