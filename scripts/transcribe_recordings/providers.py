@@ -5,6 +5,7 @@ every remote ID before moving on, so an interrupted job resumes instead of payin
 returns the provider's JSON, or None when the job is still running.
 """
 
+import json
 import os
 import time
 import uuid
@@ -145,16 +146,17 @@ def soniox_cleanup(state):
             soniox_delete(f"{kind}/{item}")
 
 
-def sarvam_api(method, path, **kwargs):
+def sarvam_api(key, method, path, **kwargs):
     return request(
         method,
         "https://api.sarvam.ai/speech-to-text/job/v1" + path,
-        headers={"api-subscription-key": os.environ["SARVAM_API_KEY"]},
+        headers={"api-subscription-key": key},
         **kwargs,
     ).json()
 
 
 def sarvam(audio, state, save, terms):
+    keys = json.loads(os.environ["SARVAM_API_KEYS"])  # label to key, in the order to try them
     if not state.get("job"):
         params = {
             "model": state["model"],
@@ -166,11 +168,23 @@ def sarvam(audio, state, save, terms):
         }
         if terms:  # the API takes 50 terms of up to 64 characters
             params["keyterms"] = [term for term in terms if len(term) <= 64][:50]
-        save(job=sarvam_api("POST", "", json={"job_parameters": params})["job_id"])
-    job = state["job"]
+        for label, key in keys.items():
+            try:
+                job = sarvam_api(key, "POST", "", json={"job_parameters": params})["job_id"]
+            except RequestError as exc:
+                if exc.status not in (402, 403):  # out of credit, or not a valid key
+                    raise
+                print(f"  {label}: {exc}")
+                continue
+            save(job=job, key=label)
+            break
+        else:
+            raise OutOfCredit("no Sarvam key has credit")
+    # Only the key that created a job can see it.
+    job, key = state["job"], keys[state["key"]]
     if not state.get("uploaded"):
         name = "audio.wav"
-        links = sarvam_api("POST", "/upload-files", json={"job_id": job, "files": [name]})
+        links = sarvam_api(key, "POST", "/upload-files", json={"job_id": job, "files": [name]})
         with audio.open("rb") as stream:
             # The signed URL carries its own credentials, so the API key is never sent there.
             request(
@@ -188,17 +202,22 @@ def sarvam(audio, state, save, terms):
         if not state.get("submitted"):
             save(submitted=True)
         # After an unclear reply the job may already be running, so ask before starting it.
-        if sarvam_api("GET", f"/{job}/status")["job_state"] in ("Accepted", "Pending"):
-            sarvam_api("POST", f"/{job}/start")
+        if sarvam_api(key, "GET", f"/{job}/status")["job_state"] in ("Accepted", "Pending"):
+            try:
+                sarvam_api(key, "POST", f"/{job}/start")
+            except RequestError as exc:
+                if exc.status == 402:  # never started, so the next run can use another key
+                    save(job=None, uploaded=False, submitted=False)
+                raise
         save(started=True)
     for _ in range(POLLS):
-        status = sarvam_api("GET", f"/{job}/status")
+        status = sarvam_api(key, "GET", f"/{job}/status")
         if status["job_state"] in ("Completed", "PartiallyCompleted", "Failed"):
             for detail in status.get("job_details") or []:
                 if detail.get("state") == "Success" and detail.get("outputs"):
                     name = detail["outputs"][0]["file_name"]
                     links = sarvam_api(
-                        "POST", "/download-files", json={"job_id": job, "files": [name]}
+                        key, "POST", "/download-files", json={"job_id": job, "files": [name]}
                     )
                     return request("GET", links["download_urls"][name]["file_url"]).json()
             raise JobFailed(status["job_state"])
@@ -207,7 +226,7 @@ def sarvam(audio, state, save, terms):
 
 ADAPTERS = {"soniox": soniox, "sarvam": sarvam}
 CLEANUP = {"soniox": soniox_cleanup}
-KEYS = {"soniox": "SONIOX_API_KEY", "sarvam": "SARVAM_API_KEY"}
+KEYS = {"soniox": "SONIOX_API_KEY", "sarvam": "SARVAM_API_KEYS"}
 
 # Paise reserved for each started minute. List prices plus 18% tax, rounded up. Soniox bills
 # by token in dollars, and Hindi with a word list measured about 25 paise before tax.
