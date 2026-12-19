@@ -45,6 +45,9 @@ build-backend = "setuptools.build_meta"
 include = ["app*", "shared*", "scripts*"]
 exclude = ["logs*", "tests*"]
 
+[tool.setuptools.package-data]
+"scripts.transcribe_recordings" = ["summary-*.md"]
+
 [dependency-groups]
 dev = [
     "httpx>=0.28.1",

@@ -6,24 +6,32 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unicodedata
 from contextlib import closing, contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from . import summaries
 from .audio import clock
+from .summaries import LOCAL, readonly
 
-VERSION = 3
-LOCAL = timezone(timedelta(hours=5, minutes=30))
+VERSION = 4
 SCHEMA = """
 create table metadata(signature text);
 create table recordings(path text primary key, fingerprint text, source text,
 started text, minutes real, office integer, status text, engine text, cost integer,
-transcript text, topic text, size integer, mtime integer);
+transcript text, size integer, mtime integer);
 create table passages(recording text references recordings(path), time integer, text text);
-create virtual table search using fts5(text,
+create index passages_recording on passages(recording);
+create table summaries(recording text primary key references recordings(path), title text,
+    text text, place text, written_by text, written_on text, out_of_date integer);
+create view catalog as
+    select r.*, s.title, s.place, s.out_of_date from recordings r
+    left join summaries s on s.recording=r.path;
+create virtual table search using fts5(text, recording unindexed, time unindexed,
     tokenize="unicode61 categories 'L* N* Co Mn Mc'");
 create virtual table vocabulary using fts5vocab(search,'row');
 create table spellings(term text primary key, english text);
@@ -40,10 +48,6 @@ def replacement(path):
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
-
-
-def readonly(path):
-    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
 
 
 def probe(path):
@@ -144,7 +148,7 @@ def add(db, root, item, meta, job, seen):
             None,
         )
     db.execute(
-        "insert into recordings values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "insert into recordings values(?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             relative,
             fingerprint,
@@ -156,7 +160,6 @@ def add(db, root, item, meta, job, seen):
             engine,
             cost,
             "\n".join(texts) or None,
-            meta.get("topic"),
             size,
             mtime,
         ),
@@ -170,7 +173,24 @@ def add(db, root, item, meta, job, seen):
             )
 
 
-def rebuild(jobs, root, files, digest):
+def add_summary(db, recording, content):
+    try:
+        if content is None:
+            raise ValueError("unreadable summary")
+        # The writer and the prototype read Markdown with universal newlines.
+        text = content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        fields, title, body = summaries.parse_summary(text, recording)
+        lines = summaries.transcript_lines(db, recording)
+        db.execute(
+            "insert into summaries values(?,?,?,?,?,?,?)",
+            (recording, title, body, fields.get("place"), fields["written_by"],
+             fields["written_on"], fields["transcript"] != summaries.transcript_hash(lines)),
+        )
+    except ValueError:
+        print(f"Skipping broken summary for {recording}", file=sys.stderr)
+
+
+def rebuild(jobs, root, files, digest, summaries_dir=None):
     root.mkdir(parents=True, exist_ok=True)
     with replacement(root / "jobs-backup.sqlite3") as backup:
         jobs.backup(backup)
@@ -195,9 +215,22 @@ def rebuild(jobs, root, files, digest):
         for p in root.rglob("*")
         if p.suffix in (".md", ".json") and p.is_file()
     )
+    summary_files = {}
+    if summaries_dir is not None:
+        for _, (recording, _, _) in audio:
+            try:
+                summary_files[recording] = summaries.summary_path(summaries_dir, recording).read_bytes()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                summary_files[recording] = None
+    summary_digests = [
+        (recording, hashlib.sha256(content).hexdigest() if content is not None else None)
+        for recording, content in summary_files.items()
+    ]
     signature = hashlib.sha256(
         json.dumps(
-            [VERSION, [key for _, key in audio], docs, metadata, spellings, records]
+            [VERSION, [key for _, key in audio], docs, metadata, spellings, records, summary_digests]
         ).encode()
     ).hexdigest()
     try:
@@ -235,8 +268,15 @@ def rebuild(jobs, root, files, digest):
         db.execute("""update recordings set status='duplicate'
             where transcript is null and fingerprint in
             (select fingerprint from recordings where transcript is not null)""")
+        for recording, content in summary_files.items():
+            add_summary(db, recording, content)
         db.create_function("normalize", 1, normalize)
-        db.execute("insert into search(rowid,text) select rowid,normalize(text) from passages")
+        db.execute(
+            "insert into search(text,recording,time) select normalize(text),recording,time from passages"
+        )
+        db.execute(
+            "insert into search(text,recording) select normalize(text),recording from summaries"
+        )
         if not all(re.fullmatch("[a-z]+", v) for v in spellings.values()):
             raise ValueError("expected lowercase English words in spellings.json")
         db.executemany(
@@ -299,18 +339,32 @@ def arguments(commands):
         parser.add_argument("--to", type=date.fromisoformat)
         parser.add_argument("--source", choices=("phone", "watch"))
         parser.add_argument("--office", action="store_true")
+        parser.add_argument("--place", help="use summaries with this place")
         parser.add_argument("--min-minutes", type=float)
         parser.add_argument("--all", action="store_true")
+    commands.add_parser("show", help="print a recording summary").add_argument("path")
 
 
 def query(args, root):
     with closing(readonly(root / "recordings.db")) as db:
         db.row_factory = sqlite3.Row
+        if args.action == "show":
+            # Recorders put narrow spaces in names, which nobody types.
+            rows = db.execute("select * from summaries")
+            row = next((r for r in rows if r["recording"].split() == args.path.split()), None)
+            if row is None:
+                print("No summary for that recording.", file=sys.stderr)
+                return 1
+            if row["out_of_date"]:
+                print("[out of date]\n")
+            print(row["text"], end="" if row["text"].endswith("\n") else "\n")
+            return 0
         conditions = {
             "date(started)>=?": args.since,
             "date(started)<=?": args.to,
             "source=?": args.source,
             "office=?": args.office or None,
+            "place=? collate nocase": args.place,
             "minutes>=?": args.min_minutes,
         }
         filters = [
@@ -324,14 +378,15 @@ def query(args, root):
 
         def summary(row):
             length = f"{row['minutes']:.1f} min" if row["minutes"] else "? min"
-            topic = row["topic"] or row["path"]
+            title = row["title"] or row["path"]
             if args.action == "search" and not args.full:
-                topic = textwrap.shorten(topic, width=68, placeholder="…")
-            return f"{row['started']} {row['source']} {length} · {topic}"
+                title = textwrap.shorten(title, width=68, placeholder="…")
+            stale = " [out of date]" if row["out_of_date"] else ""
+            return f"{row['started']} {row['source']} {length} · {title}{stale}"
 
         if args.action == "list":
             for row in db.execute(
-                f"select * from recordings where {scope} order by started", params
+                f"select * from catalog where {scope} order by started", params
             ):
                 print(summary(row), row["status"])
             return 0
@@ -341,10 +396,10 @@ def query(args, root):
         groups = [[w, *alternatives(db, w)] for w in words]
         hits = set()
         results = {}
-        sql = f"""select r.*,p.rowid as id,p.time,highlight(search,0,char(1),char(2)) as line
-            from search join passages p on search.rowid=p.rowid
-            join recordings r on r.path=p.recording
-            where search match ? and {scope} order by started,p.time"""
+        sql = f"""select r.*,search.rowid as id,search.time,
+            highlight(search,0,char(1),char(2)) as line
+            from search join catalog r on r.path=search.recording
+            where search match ? and {scope} order by started,search.time"""
         for expanded in (False, True):
             if expanded and all(len(g) == 1 for g in groups):
                 break
@@ -368,8 +423,10 @@ def query(args, root):
         for rows in groups if args.full else groups[:10]:
             count = len(rows)
             print(summary(rows[0][0]), f"· {count} match" + ("es" if count != 1 else ""))
+            rows.sort(key=lambda hit: hit[0]["time"] is not None)
             for row, label in rows if args.full else rows[:3]:
-                print("  " + clock(row["time"]) + label, excerpt(row["line"], args.full))
+                source = "summary" if row["time"] is None else clock(row["time"])
+                print("  " + source + label, excerpt(row["line"], args.full))
             if not args.full and len(rows) > 3:
                 print(f"  {len(rows) - 3} more passages not shown")
         if not args.full and len(groups) > 10:
@@ -379,7 +436,7 @@ def query(args, root):
             )
         if not hits:
             count = db.execute(
-                f"select count(*) from recordings where {where} and transcript is null "
+                f"select count(*) from catalog where {where} and transcript is null "
                 "and status!='duplicate'",
                 params,
             ).fetchone()[0]
