@@ -122,8 +122,9 @@ def soniox(audio, state, save, terms):
             reason = job.get("error_type")
             if str(reason).endswith(("_balance_exhausted", "_budget_exhausted")):
                 # Forget the refused job but keep the upload, so the next run submits it again.
-                soniox_delete(path)
+                # Save first: if the delete is cut short, the next run still submits a new job.
                 save(job=None, submitted=False)
+                soniox_delete(path)
                 raise OutOfCredit(reason)
             raise JobFailed(reason)
         time.sleep(POLL_SECONDS)
