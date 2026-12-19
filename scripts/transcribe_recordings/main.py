@@ -354,7 +354,7 @@ def main():
     commands.add_parser("rebuild", help="refresh the local recording catalog")
     library.arguments(commands)
     args = parser.parse_args()
-    if args.action in ("list", "search"):
+    if args.action in ("list", "search", "show"):
         return library.query(args, Path(os.environ["TRANSCRIPTS_DIR"]))
     folder = Path(os.environ["TRANSCRIPTION_STATE_DIR"]).resolve()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -376,7 +376,8 @@ def main():
                 return transcribe(db, folder, settings, getattr(args, "filename", None))
         finally:
             try:
-                library.rebuild(db, settings.transcripts, inventory(settings), digest)
+                summaries_dir = Path(os.getenv("SUMMARIES_DIR") or settings.recordings / "summaries")
+                library.rebuild(db, settings.transcripts, inventory(settings), digest, summaries_dir)
             except Exception as exc:
                 raise SystemExit(f"Recording catalog update failed: {exc}") from None
         return 0

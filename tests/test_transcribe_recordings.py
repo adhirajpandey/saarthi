@@ -552,3 +552,79 @@ def test_catalog_limits_and_duplicate(tmp_path, monkeypatch, capsys):
     assert "2 more passages" in result and "1 more recording" in result
     assert result.count("Lamps") == 12
     assert cli("search", "lamp", "--full").count("Lamps") == 15
+
+
+def test_catalog_summaries(tmp_path, monkeypatch, capsys):
+    for name, value in environment(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    root = tmp_path / "in"
+    out = root / "transcripts"
+    out.mkdir()
+    monkeypatch.setattr(main.library, "probe", lambda p: ("2030-01-03 10:00:00", 5))
+    (root / "one.m4a").write_bytes(b"first")
+    (root / "two.m4a").write_bytes(b"second")
+    transcript = out / "one.md"
+    transcript.write_text("[00:00:04] Lamp speech\n")
+    (out / "two.md").write_text("[00:00:01] Lamp too\n")
+    (out / "topics.json").write_text(json.dumps({"one.m4a": {"topic": "Legacy topic"}}))
+
+    def cli(*args, code=0):
+        monkeypatch.setattr("sys.argv", ["recordings", *args])
+        assert main.main() == code
+        return capsys.readouterr()
+
+    cli("rebuild")
+    listing = cli("list").out
+    assert "one.m4a" in listing and "two.m4a" in listing and "Legacy topic" not in listing
+    assert "one.m4a" in cli("search", "lamp").out
+    assert "No summary" in cli("show", "one.m4a", code=1).err
+
+    folder = root / "summaries"
+    folder.mkdir()
+    target = folder / "one.md"
+    fields = {
+        "recording": "one.m4a",
+        "place": "Studio",
+        "transcript": main.library.summaries.transcript_hash([(4, "Lamp speech")]),
+        "written_by": "Fake model, checked",
+        "written_on": "2030-01-03",
+    }
+    head = "".join(f"{key}: {json.dumps(value)}\n" for key, value in fields.items())
+    summary = f"---\n{head}---\n# Lighting decisions\n\nThe lamps were moved.\n"
+    target.write_text(summary)
+    assert "Indexed" in cli("rebuild").out
+    assert "unchanged" in cli("rebuild").out
+    assert "Lighting decisions" in cli("list").out
+    assert "two.m4a" not in cli("list", "--place", "studio").out
+    assert cli("show", "one.m4a").out == "# Lighting decisions\n\nThe lamps were moved.\n"
+    assert "summary" in cli("search", "decisions").out
+    results = cli("search", "lamp", "--place", "Studio").out.splitlines()
+    assert len(results) == 3
+    assert "Lighting decisions" in results[0]
+    assert "summary [lamps]" in results[1]
+    assert "00:00:04" in results[2]
+
+    stat = target.stat()
+    target.write_text(summary.replace("Lighting", "Fixtures"))
+    os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    cli("rebuild")
+    assert "Fixtures decisions" in cli("list").out
+
+    transcript.write_text("[00:00:04] Lamp changed\n")
+    cli("rebuild")
+    assert "Fixtures decisions [out of date]" in cli("list").out
+    assert "Fixtures decisions [out of date]" in cli("search", "lamp").out
+    assert cli("show", "one.m4a").out.startswith("[out of date]\n")
+
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    target.rename(custom / target.name)
+    cli("rebuild")
+    assert "Fixtures decisions" not in cli("list").out
+    monkeypatch.setenv("SUMMARIES_DIR", str(custom))
+    cli("rebuild")
+    assert "Fixtures decisions" in cli("list").out
+    (custom / target.name).write_text("invalid")
+    assert "Skipping broken summary for one.m4a" in cli("rebuild").err
+    assert "one.m4a" in cli("list").out
+    assert "summary" not in cli("search", "lamp").out
