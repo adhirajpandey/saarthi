@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -132,7 +133,7 @@ def ask(command, system, body, stop):
     timeout = min(60 * 60, 15 * 60 + len(body) / 30)
     with tempfile.TemporaryDirectory() as cwd, subprocess.Popen(
         args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace", cwd=cwd,
+        text=True, encoding="utf-8", errors="replace", cwd=cwd, start_new_session=True,
     ) as process:
         deadline = monotonic() + timeout
         payload = body
@@ -143,6 +144,11 @@ def ask(command, system, body, stop):
             except subprocess.TimeoutExpired:
                 payload = None
                 if stop.is_set() or monotonic() >= deadline:
+                    # Kill the whole group, so no child keeps the pipes and the job lock open.
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                     process.kill()
                     process.communicate()
                     if stop.is_set():
