@@ -1,11 +1,37 @@
 import json
 import sqlite3
 import sys
+from contextlib import nullcontext
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from scripts.transcribe_recordings import summaries
+
+
+@pytest.mark.parametrize(
+    "characters, elapsed, timed_out",
+    [(30, 1000, True), (30_000, 1000, False), (100_000, 3600, True)],
+)
+def test_model_command_timeout_scales_with_input(monkeypatch, characters, elapsed, timed_out):
+    process = Mock(returncode=0)
+    process.communicate.side_effect = [
+        summaries.subprocess.TimeoutExpired("model", 0.5),
+        ('{"result": "# Summary"}', ""),
+    ]
+    monkeypatch.setattr(summaries.subprocess, "Popen", lambda *a, **kw: nullcontext(process))
+    times = iter((0, elapsed))
+    monkeypatch.setattr(summaries, "monotonic", lambda: next(times))
+    args = (["model"], "instructions", "a" * characters, Event())
+    if timed_out:
+        with pytest.raises(ValueError, match="model command timed out"):
+            summaries.ask(*args)
+        process.kill.assert_called_once_with()
+    else:
+        assert summaries.ask(*args) == "# Summary"
+        process.kill.assert_not_called()
 
 
 @pytest.fixture

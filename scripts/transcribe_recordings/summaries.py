@@ -128,11 +128,13 @@ def ask(command, system, body, stop):
     if stop.is_set():
         raise AccountUnavailable
     args = [arg.replace(PROMPT, system) for arg in command]
+    # Give each pass 15 minutes plus one second for every 30 input characters.
+    timeout = min(60 * 60, 15 * 60 + len(body) / 30)
     with tempfile.TemporaryDirectory() as cwd, subprocess.Popen(
         args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", cwd=cwd,
     ) as process:
-        deadline = monotonic() + 900
+        deadline = monotonic() + timeout
         payload = body
         while True:
             try:
