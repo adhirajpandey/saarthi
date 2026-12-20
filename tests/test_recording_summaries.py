@@ -1,11 +1,65 @@
 import json
 import sqlite3
 import sys
+from contextlib import nullcontext
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from scripts.transcribe_recordings import summaries
+
+
+@pytest.mark.parametrize(
+    "body, elapsed, timed_out",
+    [
+        ("a" * 30, 1000, True),
+        ("a" * 30_000, 1000, False),
+        ("a" * 30_000, 1899, False),
+        ("a" * 30_000, 1900, True),
+        ("क" * 30_000, 1899, False),
+        ("क" * 30_000, 1900, True),
+        ("a" * 81_000, 3599, False),
+        ("a" * 100_000, 3599, False),
+        ("a" * 100_000, 3600, True),
+    ],
+    ids=[
+        "short-input-times-out", "long-input-has-more-time", "just-before-scaled-deadline",
+        "at-scaled-deadline", "hindi-counts-characters", "hindi-at-scaled-deadline",
+        "just-before-cap", "over-cap-before-hour", "over-cap-at-hour",
+    ],
+)
+def test_model_command_timeout_scales_with_input(monkeypatch, body, elapsed, timed_out):
+    process = Mock(returncode=0, pid=12345)
+    monkeypatch.setattr(summaries.os, "killpg", Mock())
+    process.communicate.side_effect = [
+        summaries.subprocess.TimeoutExpired("model", 0.5),
+        ('{"result": "# Summary"}', ""),
+    ]
+    monkeypatch.setattr(summaries.subprocess, "Popen", lambda *a, **kw: nullcontext(process))
+    times = iter((0, elapsed))
+    monkeypatch.setattr(summaries, "monotonic", lambda: next(times))
+    args = (["model"], "instructions", body, Event())
+    if timed_out:
+        with pytest.raises(ValueError, match="model command timed out"):
+            summaries.ask(*args)
+        summaries.os.killpg.assert_called_once_with(12345, summaries.signal.SIGKILL)
+        process.kill.assert_called_once_with()
+    else:
+        assert summaries.ask(*args) == "# Summary"
+        process.kill.assert_not_called()
+
+
+def test_model_command_timeout_kills_children_holding_the_output(monkeypatch):
+    times = iter((0, *[10_000] * 100))
+    monkeypatch.setattr(summaries, "monotonic", lambda: next(times))
+    from time import monotonic as clock
+
+    begin = clock()
+    with pytest.raises(ValueError, match="model command timed out"):
+        summaries.ask(["sh", "-c", "sleep 30 & cat >/dev/null; sleep 30"], "x", "body", Event())
+    assert clock() - begin < 10
 
 
 @pytest.fixture
