@@ -49,7 +49,7 @@ def test_new_issues_send_once_and_omit_private_fields(alert_cli, tmp_path, capsy
         ("recording-f", {"stage": "held", "held_month": "2000-01", "intervention": "budget"}),
     )
     assert cli("--dry-run") == 0
-    assert "monthly transcription budget" in capsys.readouterr().out
+    assert "transcription budget" in capsys.readouterr().out
     assert not (tmp_path / alerts.STATE_DB).exists()
     assert not (tmp_path / "alerts.lock").exists()
     available.assert_not_called()
@@ -58,7 +58,7 @@ def test_new_issues_send_once_and_omit_private_fields(alert_cli, tmp_path, capsy
     assert cli() == cli() == 0
     send.assert_called_once()
     message, settings = send.call_args.args
-    for text in ("monthly transcription budget", "could not be read", "Sarvam refused transcription", "Transcription has failed"):
+    for text in ("transcription budget", "could not be read", "Sarvam is out of credit", "Transcription has failed"):
         assert text in message
     for private in ("recording-a", "recording-b", "m4a", "secret", settings.target, str(tmp_path)):
         assert private not in message
@@ -68,7 +68,7 @@ def test_new_issues_send_once_and_omit_private_fields(alert_cli, tmp_path, capsy
     add_jobs(tmp_path, ("new", {"stage": "pending", "provider": "sarvam", "intervention": "credit"}))
     assert cli() == 0
     assert send.call_count == 2
-    assert "Sarvam refused transcription" in send.call_args.args[0]
+    assert "Sarvam is out of credit" in send.call_args.args[0]
 
 
 def test_no_historical_issues_or_routine_success(alert_cli, tmp_path):
@@ -88,7 +88,7 @@ def test_repeated_scheduled_failures_and_recovery(alert_cli):
     assert cli("--summary-exit", "1", "--transcription-exit", "1") == 0
     send.assert_called_once()
     message = send.call_args.args[0]
-    assert "Recording summaries have failed repeatedly" in message
+    assert "Summaries have failed" in message
     assert "Transcription has failed" in message
     assert cli("--summary-exit", "1") == 0
     send.assert_called_once()
@@ -96,7 +96,7 @@ def test_repeated_scheduled_failures_and_recovery(alert_cli):
     for _ in range(alerts.REPEATED_FAILURES):
         assert cli("--summary-exit", "1") == 0
     assert send.call_count == 2
-    assert "Recording summaries" in send.call_args.args[0]
+    assert "Summaries have failed" in send.call_args.args[0]
     assert "Transcription has failed" not in send.call_args.args[0]
 
 

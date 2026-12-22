@@ -17,7 +17,7 @@ Scripts are exposed via `pyproject.toml`:
 Remarks:
 
 - MCP is served by `mcp-server/server.py`; it is not a `pyproject.toml` script entry point.
-- Recording interventions use `python -m scripts.transcribe_recordings.alerts`.
+- Recording messages use `python -m scripts.transcribe_recordings.alerts`.
 
 ### Shared Runtime Behavior
 
@@ -51,7 +51,7 @@ to that socket. Host configuration is described in
 
 ## Scripts
 
-### Recording intervention alerts
+### Recording messages
 
 Run the alert command after scheduled recording processing. The command uses
 `TRANSCRIPTION_STATE_DIR` for the jobs database and persists deduplication in
@@ -78,7 +78,8 @@ The command reads the existing `WHATSAPP_ENABLED`, `WHATSAPP_TARGET_PERSONAL`,
 `WHATSAPP_SOCKET_PATH`, and `WHATSAPP_TIMEOUT_SECONDS` from
 `app/config/config.py`. It accepts a direct personal contact JID. Mount the
 wacli store directory read-only so the command can connect to the existing
-socket. Messages use fixed text and go to the configured private chat.
+socket. Problem alerts use fixed text. All messages go to the configured private
+chat.
 
 `--dry-run` previews a message without changing alert state or opening the
 socket. The command exits `0` for a quiet run, successful delivery, or
@@ -87,6 +88,15 @@ or failed delivery. If the socket is unreachable, the next run can attempt
 delivery while the issue remains active. After a send is attempted the alert
 is recorded as reported, so a timeout after acceptance cannot cause a
 duplicate message.
+
+Set `TRANSCRIPTS_DIR` to announce recordings that are ready. This happens only
+when `--summary-exit` is passed, after the index has been refreshed. One message
+lists every new recording with its start time, length, source and summary title,
+up to ten. The first run notes existing recordings without announcing them.
+Each recording is announced once, tracked by content, so renaming a file stays
+quiet. If its summary failed, the message says so and no second message follows.
+Pass `--summaries-waiting` when another summary pass is due straight away, so
+recordings without a summary wait for it.
 
 ### `backup-dbs`
 

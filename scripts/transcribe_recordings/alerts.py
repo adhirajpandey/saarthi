@@ -1,4 +1,4 @@
-"""Send private WhatsApp alerts for recording issues that need intervention."""
+"""Send private WhatsApp messages about recordings: problems, then new ones that are ready."""
 from __future__ import annotations
 
 import argparse
@@ -11,17 +11,19 @@ from contextlib import closing, nullcontext
 from datetime import datetime
 from pathlib import Path
 
+from . import ready
+
 REPEATED_FAILURES = 3
 STATE_DB = "alerts.sqlite3"
 PROVIDERS = {"soniox": "Soniox", "sarvam": "Sarvam"}
 MESSAGES = {
-    "budget": "The monthly transcription budget is holding recordings. Review the cap if they need to run this month.",
-    "broken": "Some recordings could not be read or accepted. Check the recording status and resync or reroute the affected files.",
-    "transcription": "Transcription has failed and needs attention. Check the recording status and transcription job log.",
-    "summary": "Recording summaries have failed repeatedly. Check the summary job log.",
-    "summary-account": "The recording summary model account is out of quota or signed out. Check the account before retrying.",
-    "sync-stale": "Recording sync has not completed in over 27 hours. Check the phone sync and its connection.",
-    "watch-incomplete": "Some watch recordings are still incomplete on the phone. Keep the watch and phone connected and check their transfers.",
+    "budget": "This month's transcription budget is used up, so recordings are waiting. Raise the cap if you need them now.",
+    "broken": "Some recordings could not be read. Check their status and sync them again.",
+    "transcription": "Transcription has failed. Check the transcription log.",
+    "summary": "Summaries have failed 3 times in a row. Check the summary log.",
+    "summary-account": "The summary account is out of quota or signed out. Check its login.",
+    "sync-stale": "No sync from the Pixel in over 27 hours. Check that it's online, then tap the sync button.",
+    "watch-incomplete": "Some watch recordings are incomplete on the phone. Keep the watch and phone close until they finish.",
 }
 
 
@@ -120,8 +122,8 @@ def message_for(issues):
     messages = [message for kind, message in MESSAGES.items() if kind in kinds]
     for provider, label in PROVIDERS.items():
         if ("credit", provider) in issues:
-            messages.append(f"{label} refused transcription for lack of credit or budget. Check its account limits.")
-    return "Recording pipeline needs attention.\n\n" + "\n\n".join(messages)
+            messages.append(f"{label} is out of credit. Top it up or check its limits.")
+    return "*Recordings need attention*\n" + "\n\n".join(messages)
 
 
 def run(folder, settings, exit_codes, sync_checks, dry_run=False):
@@ -156,9 +158,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--transcription-exit", type=int, help="exit status of the scheduled transcription")
     parser.add_argument("--summary-exit", type=int, help="exit status of the scheduled summary")
+    parser.add_argument("--summaries-waiting", action="store_true", help="hold recordings without a summary for the next summary pass")
     parser.add_argument("--sync-stale", type=int, choices=(0, 1), help="whether the latest phone sync is stale")
     parser.add_argument("--watch-incomplete", type=int, choices=(0, 1), help="whether watch transfers are still incomplete")
-    parser.add_argument("--dry-run", action="store_true", help="preview new alerts without writing state or sending")
+    parser.add_argument("--dry-run", action="store_true", help="preview new messages without writing state or sending")
     args = parser.parse_args()
     try:
         settings = get_recording_alert_whatsapp_settings()
@@ -169,13 +172,21 @@ def main():
         return 0
     try:
         folder = Path(os.environ["TRANSCRIPTION_STATE_DIR"]).resolve(strict=True)
-        return run(
+        failed = run(
             folder, settings, {"transcription": args.transcription_exit, "summary": args.summary_exit},
             {"sync-stale": args.sync_stale, "watch-incomplete": args.watch_incomplete},
             dry_run=args.dry_run,
         )
+        transcripts = os.getenv("TRANSCRIPTS_DIR")
+        if transcripts and (args.dry_run or args.summary_exit not in (None, 75)):
+            failed = ready.announce(
+                folder / STATE_DB, Path(transcripts) / "recordings.db", settings,
+                summary_failed=bool(args.summary_exit), summaries_waiting=args.summaries_waiting,
+                dry_run=args.dry_run,
+            ) or failed
+        return failed
     except (KeyError, OSError, sqlite3.Error, ValueError):
-        parser.exit(1, "Could not read or update recording alert state.\n")
+        parser.exit(1, "Could not read or update recording message state.\n")
 
 
 if __name__ == "__main__":
