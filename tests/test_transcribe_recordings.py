@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from scripts.transcribe_recordings import audio, main, providers
+from scripts.transcribe_recordings import alerts, audio, main, providers
 
 WATCH = Path("Sounds/Watch")
 
@@ -126,12 +126,14 @@ def test_budget_holds_without_decoding_again(pipeline, monkeypatch):
     pipeline.settings.budget = 29
     assert pipeline.run() == pipeline.run() == 0
     assert pipeline.stages() == {"new.m4a": "held"}
+    assert alerts.job_issues(pipeline.folder, main.this_month()) == {("budget", main.this_month())}
     assert main.spent(pipeline.db) == 0
     audio.prepare.assert_called_once()
     phone.assert_not_called()
     pipeline.settings.budget = 30
     assert pipeline.run() == 0
     assert pipeline.stages() == {"new.m4a": "done"}
+    assert not alerts.job_issues(pipeline.folder, main.this_month())
 
 
 def test_budget_starts_again_each_month(pipeline, monkeypatch):
@@ -227,6 +229,7 @@ def test_soniox_refusal_is_retried(pipeline, monkeypatch):
     monkeypatch.setattr(providers, "soniox_api", api)
     assert pipeline.run() == 1
     assert main.status(pipeline.db)["jobs"][0]["error"] == "RequestError: HTTP 402"
+    assert alerts.job_issues(pipeline.folder, main.this_month()) == {("credit", "soniox")}
     api.side_effect = [
         reply({"id": "job"}),
         reply({"status": "completed"}),
@@ -236,6 +239,7 @@ def test_soniox_refusal_is_retried(pipeline, monkeypatch):
     ]
     assert pipeline.run() == 0
     assert pipeline.stages() == {"new.m4a": "done"}
+    assert not alerts.job_issues(pipeline.folder, main.this_month())
     assert main.spent(pipeline.db) == 30
 
 
@@ -257,6 +261,7 @@ def test_soniox_job_waits_for_credit(pipeline, monkeypatch, reason, deleted, err
     assert api.call_args.args == ("DELETE", "transcriptions/a")
     assert pipeline.stages() == {"new.m4a": "pending"}
     assert main.status(pipeline.db)["jobs"][0]["error"].startswith(error)
+    assert alerts.job_issues(pipeline.folder, main.this_month()) == {("credit", "soniox")}
     api.side_effect = [
         reply({"id": "b"}),
         reply({"status": "completed"}),
@@ -339,6 +344,7 @@ def test_sarvam_uses_the_next_key(pipeline, monkeypatch, status, capsys):
         ("first", "POST"), ("second", "POST"), ("second", "POST"), ("second", "POST"),
     ]
     assert main.status(pipeline.db)["jobs"][0]["key"] == "two"
+    assert not alerts.job_issues(pipeline.folder, main.this_month())
     output = capsys.readouterr().out
     assert f"one: HTTP {status}" in output
     assert "first" not in output and "second" not in output
@@ -354,13 +360,15 @@ def test_sarvam_waits_when_no_key_has_credit(pipeline, monkeypatch):
     job = main.status(pipeline.db)["jobs"][0]
     assert job["stage"] == "pending"
     assert "no Sarvam key has credit" in job["error"]
+    assert alerts.job_issues(pipeline.folder, main.this_month()) == {("credit", "sarvam")}
     assert api.call_count == 2
     api.side_effect = providers.RequestError(429)  # busy, so another key is not the answer
     assert pipeline.run() == 1
     assert api.call_count == 3
 
 
-def test_sarvam_start_refused_for_credit(pipeline, monkeypatch):
+@pytest.mark.parametrize("last_key_works", [True, False])
+def test_sarvam_start_refused_for_credit(pipeline, monkeypatch, last_key_works):
     keys = {"one": "first", "two": "second", "three": "third"}
     monkeypatch.setenv("SARVAM_API_KEYS", json.dumps(keys))
     pipeline.activate()
@@ -369,12 +377,12 @@ def test_sarvam_start_refused_for_credit(pipeline, monkeypatch):
     started = []
 
     def api(key, method, path, **kwargs):
-        """Every key creates jobs, but only the third has enough credit to start one."""
+        """Every key creates jobs, but only the third can start one when funded."""
         if path == "/upload-files":
             return links
         if path.endswith("/start"):
             started.append(key)
-            if key != "third":
+            if key != "third" or not last_key_works:
                 raise providers.RequestError(402)
             return {}
         if method == "POST":
@@ -385,11 +393,17 @@ def test_sarvam_start_refused_for_credit(pipeline, monkeypatch):
 
     monkeypatch.setattr(providers, "sarvam_api", api)
     monkeypatch.setattr(providers, "request", Mock())
-    for _ in range(4):
+    for _ in range(2):
         assert pipeline.run() == 1
+        assert alerts.job_issues(pipeline.folder, main.this_month()) == {("credit-fallback", "sarvam")}
+    assert pipeline.run() == 1
+    expected = set() if last_key_works else {("credit", "sarvam")}
+    assert alerts.job_issues(pipeline.folder, main.this_month()) == expected
     assert started == ["first", "second", "third"]
     assert main.status(pipeline.db)["jobs"][0]["key"] == "three"
     assert main.spent(pipeline.db) == 65
+    assert pipeline.run() == 1
+    assert alerts.job_issues(pipeline.folder, main.this_month()) == expected
 
 
 def test_skips_broken_hidden_and_unfinished(pipeline, monkeypatch):
@@ -402,7 +416,24 @@ def test_skips_broken_hidden_and_unfinished(pipeline, monkeypatch):
     assert pipeline.run() == pipeline.run() == 0
     prepare.assert_called_once()
     assert pipeline.stages() == {"broken.m4a": "invalid"}
+    assert alerts.job_issues(pipeline.folder, main.this_month()) == {("broken", main.digest(pipeline.root / "broken.m4a"))}
     assert main.spent(pipeline.db) == 0
+
+
+def test_repeated_processing_error_clears_on_recovery(pipeline, monkeypatch):
+    pipeline.activate()
+    path = pipeline.create("repeat.m4a", b"audio")
+    adapter = use(monkeypatch, "soniox", None)
+    adapter.side_effect = TimeoutError
+    for _ in range(alerts.REPEATED_FAILURES - 1):
+        assert pipeline.run() == 1
+        assert not alerts.job_issues(pipeline.folder, main.this_month())
+    assert pipeline.run() == 1
+    assert alerts.job_issues(pipeline.folder, main.this_month()) == {("transcription", main.digest(path))}
+    adapter.side_effect = None
+    adapter.return_value = SONIOX
+    assert pipeline.run() == 0
+    assert not alerts.job_issues(pipeline.folder, main.this_month())
 
 
 def test_recording_too_long_for_the_provider(pipeline, monkeypatch):
@@ -543,11 +574,12 @@ def test_status_works_during_a_run(tmp_path, monkeypatch, capsys):
     with (tmp_path / "state/lock").open("a") as lock:
         main.fcntl.flock(lock, main.fcntl.LOCK_EX)
         monkeypatch.setattr("sys.argv", ["transcribe-recordings", "run"])
-        with pytest.raises(SystemExit, match="another run is active"):
-            main.main()
+        assert main.main() == 75
         monkeypatch.setattr("sys.argv", ["transcribe-recordings", "status"])
         assert main.main() == 0
-    assert json.loads(capsys.readouterr().out)["reserved_inr"] == 0
+    output = capsys.readouterr()
+    assert output.err == "another run is active\n"
+    assert json.loads(output.out)["reserved_inr"] == 0
 
 
 def test_library(tmp_path, monkeypatch, capsys):

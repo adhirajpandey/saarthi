@@ -17,6 +17,7 @@ Scripts are exposed via `pyproject.toml`:
 Remarks:
 
 - MCP is served by `mcp-server/server.py`; it is not a `pyproject.toml` script entry point.
+- Recording interventions use `python -m scripts.transcribe_recordings.alerts`.
 
 ### Shared Runtime Behavior
 
@@ -49,6 +50,43 @@ to that socket. Host configuration is described in
 [Deployment](deployment.md#manual-database-restore-verification).
 
 ## Scripts
+
+### Recording intervention alerts
+
+Run the alert command after scheduled recording processing. The command uses
+`TRANSCRIPTION_STATE_DIR` for the jobs database and persists deduplication in
+`alerts.sqlite3` in the same directory. For summary account alerts, set
+`TRANSCRIPTION_STATE_DIR` for the scheduled summary command too. The alert
+runner and summary job both need write access to this state directory.
+
+```bash
+python -m scripts.transcribe_recordings.alerts \
+  --transcription-exit 0 --summary-exit 0 --sync-stale 0 --watch-incomplete 0
+```
+
+Pass the actual exit status for each job that ran and omit the flag if it
+didn't run. Three consecutive failures trigger a processing alert. A success
+resets the count and exit status `75` leaves it in place. For sync checks, pass
+`1` for a current issue, `0` after recovery, or omit the flag to keep the last
+observation. A monthly budget hold can alert once per calendar month. Credit
+exhaustion, unreadable audio, terminal transcription errors and a blocked
+summary account can alert as soon as the worker observes them. Successful
+jobs, usable alternate keys, and prior failures from before alert tracking
+started stay quiet.
+
+The command reads the existing `WHATSAPP_ENABLED`, `WHATSAPP_TARGET_PERSONAL`,
+`WHATSAPP_SOCKET_PATH`, and `WHATSAPP_TIMEOUT_SECONDS` from
+`app/config/config.py`. It accepts a direct personal contact JID. Mount the
+wacli store directory read-only so the command can connect to the existing
+socket. Messages use fixed text and go to the configured private chat.
+
+`--dry-run` previews a message without changing alert state or opening the
+socket. The command exits `0` for a quiet run, successful delivery, or
+disabled notifications, and `1` for invalid configuration, state errors,
+or failed delivery. If the socket is unreachable, the next run can attempt
+delivery while the issue remains active. After a send is attempted the alert
+is recorded as reported, so a timeout after acceptance cannot cause a
+duplicate message.
 
 ### `backup-dbs`
 

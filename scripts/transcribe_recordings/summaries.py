@@ -20,6 +20,8 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 
+from . import alerts
+
 LOCAL = timezone(timedelta(hours=5, minutes=30))
 PROMPT = "{system_prompt}"
 TITLE = re.compile(r"# (\S[^\n]*)")
@@ -339,6 +341,8 @@ def run(db, folder, args, env):
                 failed = True
     if stop.is_set():
         print("The model account is out of quota or signed out.", file=sys.stderr)
+    if state_dir := env.get("TRANSCRIPTION_STATE_DIR"):
+        alerts.record_summary_account(Path(state_dir), stop.is_set())
     return int(failed or stop.is_set())
 
 

@@ -188,14 +188,17 @@ def test_failed_check_keeps_previous_summary_and_continues(
 
 
 @pytest.mark.parametrize("mode", ["quota", "signed-out"])
-def test_model_account_failure_stops_the_run(summary_job, monkeypatch, mode):
+def test_model_account_failure_stops_the_run(summary_job, monkeypatch, tmp_path, mode):
     cli, folder, _, calls = summary_job
     monkeypatch.setenv("FAKE_MODEL_MODE", mode)
+    monkeypatch.setenv("TRANSCRIPTION_STATE_DIR", str(tmp_path))
     result = cli()
     assert result.returncode == 1
     assert result.stderr.splitlines() == ["The model account is out of quota or signed out."]
     assert calls.read_text().splitlines() == ["write"]
     assert not list(folder.rglob("*.md"))
+    with sqlite3.connect(tmp_path / summaries.alerts.STATE_DB) as db:
+        assert db.execute("select failures from stages where stage='summary-account'").fetchone() == (1,)
 
 
 def test_places_use_offset_and_strict_majority(summary_job, monkeypatch, tmp_path):
