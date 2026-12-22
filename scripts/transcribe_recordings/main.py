@@ -9,6 +9,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -16,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import audio, library, providers
+from . import alerts, audio, library, providers
 
 SETTLE_SECONDS = 120
 UNFINISHED = (".old", ".partial", ".part", ".tmp", ".inprogress")
@@ -239,10 +240,33 @@ def transcribe(db, folder, settings, filename=None):
     def dispatch(key, state):
         attempted.add(key)
         state.pop("error", None)
+        credit_blocked = False
+        credit_fallback = False
         try:
             process(db, folder, settings, key, state)
         except Exception as exc:
             state["error"] = f"{type(exc).__name__}: {exc}"[:200]
+            credit_fallback = isinstance(exc, providers.CreditFallback)
+            credit_blocked = isinstance(exc, providers.OutOfCredit) or (
+                state["provider"] == "soniox"
+                and isinstance(exc, providers.RequestError)
+                and exc.status == 402
+            )
+        state.pop("intervention", None)
+        if state["stage"] == "failed":
+            state["intervention"] = "transcription"
+        elif credit_blocked or state.get("credit_exhausted"):
+            state["intervention"] = "credit"
+            state.pop("processing_failures", None)
+        elif credit_fallback:
+            state["intervention"] = "credit-fallback"
+            state.pop("processing_failures", None)
+        elif state.get("error"):
+            failures = state["processing_failures"] = state.get("processing_failures", 0) + 1
+            if failures >= alerts.REPEATED_FAILURES:
+                state["intervention"] = "transcription"
+        else:
+            state.pop("processing_failures", None)
         with db:
             db.execute("update jobs set data=? where hash=?", (json.dumps(state), key))
         note(state["path"], state["stage"])
@@ -283,6 +307,8 @@ def transcribe(db, folder, settings, filename=None):
         if stage in ("baseline", "invalid", "failed") and not filename:
             continue
         if stage == "held" and spent(db, month) + state["needs"] > budget:
+            if state.get("held_month") != month:
+                record(db, key, paid, state | {"intervention": "budget", "held_month": month})
             results["held"] += 1
             continue
         if not os.environ.get(providers.KEYS[provider]):
@@ -313,17 +339,24 @@ def transcribe(db, folder, settings, filename=None):
                 subprocess.TimeoutExpired,
             ) as exc:
                 reason = str(exc) if isinstance(exc, audio.InvalidAudio) else "unreadable audio"
-                record(db, key, paid, kept | {"stage": "invalid", "error": reason})
+                state = kept | {"stage": "invalid", "error": reason}
+                if reason != "no speech":
+                    state["intervention"] = "broken"
+                record(db, key, paid, state)
                 note(relative, f"invalid ({reason})")
                 continue
             if info["seconds"] > providers.MAX_SECONDS[provider]:
                 reason = f"longer than {provider} accepts"
-                record(db, key, paid, kept | {"stage": "invalid", "error": reason})
+                record(db, key, paid, kept | {
+                    "stage": "invalid", "error": reason, "intervention": "broken",
+                })
                 note(relative, f"invalid ({reason})")
                 continue
             cost = math.ceil(info["seconds"] / 60) * providers.RATES[provider]
             if spent(db, month) + cost > budget:
-                record(db, key, paid, kept | {"stage": "held", "needs": cost})
+                record(db, key, paid, kept | {
+                    "stage": "held", "needs": cost, "intervention": "budget", "held_month": month,
+                })
                 note(relative, "held")
                 continue
             state = dict(
@@ -366,7 +399,8 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise SystemExit("another run is active") from None
+            print("another run is active", file=sys.stderr)
+            return 75
         db = open_db(folder)
         if args.action == "activate":
             activate(db, settings)

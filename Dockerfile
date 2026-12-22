@@ -45,5 +45,7 @@ RUN apt-get update \
 
 RUN uv sync --frozen --no-dev --group transcription
 
-# A checkout may keep its files private to their owner. The recording job runs as another user.
-RUN chmod -R a+rX /app/scripts
+# Recording jobs and alerts can run as a different user from the checkout owner.
+RUN chmod a+rx /app/app \
+    && chmod a+r /app/app/__init__.py \
+    && chmod -R a+rX /app/scripts /app/shared /app/app/config

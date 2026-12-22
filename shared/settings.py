@@ -2,6 +2,7 @@
 
 import importlib
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -528,6 +529,20 @@ def get_backup_gdrive_settings() -> BackupGdriveSettings:
 def get_restore_db_test_settings() -> RestoreDbTestSettings:
     """Return DB restore verification settings."""
     return RestoreDbTestSettings.model_validate(_build_payload(RESTORE_DB_TEST_RUNTIME_CONFIG_KEYS))
+
+
+def get_recording_alert_whatsapp_settings() -> WhatsAppSettings | None:
+    """Read only the repository settings needed for personal recording alerts."""
+    values = _load_repo_config_values(COMMON_CONFIG_KEYS - {"WHATSAPP_TARGET_FAMILY"})
+    settings = ScriptNotificationSettings.model_validate(
+        {key.lower(): value for key, value in values.items()}
+    )
+    if not settings.whatsapp_enabled:
+        return None
+    target = settings.whatsapp_settings_for_scripts()
+    if not re.fullmatch(r"[0-9]+@(?:s\.whatsapp\.net|lid)", target.target):
+        raise ValueError("Recording alerts require a personal WhatsApp contact JID")
+    return target
 
 
 def get_shikari_settings() -> ShikariSettings:

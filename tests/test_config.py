@@ -15,6 +15,7 @@ from shared.settings import (
     get_google_tasks_settings,
     get_mcp_settings,
     get_notion_settings,
+    get_recording_alert_whatsapp_settings,
     get_restore_db_test_settings,
     get_shikari_settings,
 )
@@ -33,6 +34,17 @@ def test_personal_whatsapp_does_not_require_family_target(runtime_config):
     })
     assert get_api_settings().geofence_whatsapp_enabled is False
     assert get_mcp_settings().whatsapp_settings_for_mcp().target == _PERSONAL_TARGET
+
+
+def test_recording_alerts_use_only_repo_whatsapp_config(runtime_config, monkeypatch):
+    runtime_config({"WHATSAPP_ENABLED": True, "WHATSAPP_TARGET_PERSONAL": _PERSONAL_TARGET})
+    monkeypatch.setenv("WHATSAPP_TARGET_PERSONAL", _FAMILY_TARGET)
+    assert get_recording_alert_whatsapp_settings().target == _PERSONAL_TARGET
+    runtime_config({"WHATSAPP_ENABLED": True, "WHATSAPP_TARGET_PERSONAL": _FAMILY_TARGET})
+    with pytest.raises(ValueError, match="personal WhatsApp contact"):
+        get_recording_alert_whatsapp_settings()
+    runtime_config({"WHATSAPP_ENABLED": False})
+    assert get_recording_alert_whatsapp_settings() is None
 
 
 def test_disabled_family_whatsapp_is_not_an_available_geofence_channel(runtime_config):

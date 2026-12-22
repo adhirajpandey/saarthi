@@ -30,6 +30,10 @@ class OutOfCredit(RuntimeError):
     """The provider wants more credit or a higher spending limit, so try again later."""
 
 
+class CreditFallback(RequestError):
+    """The current key refused to start the job and another key remains."""
+
+
 def request(method, url, **kwargs):
     if not url.startswith("https://"):
         raise ValueError("invalid endpoint")
@@ -111,9 +115,12 @@ def soniox(audio, state, save, terms):
                 job = soniox_api("POST", "transcriptions", json=body).json()["id"]
             except RequestError as exc:
                 if exc.status < 500:  # refused outright, so nothing was charged
-                    save(submitted=False)
+                    save(
+                        submitted=False,
+                        credit_exhausted=exc.status == 402 or state.get("credit_exhausted", False),
+                    )
                 raise
-        save(job=job)
+        save(job=job, credit_exhausted=False)
     path = "transcriptions/" + state["job"]
     for _ in range(POLLS):
         job = soniox_api("GET", path).json()
@@ -124,7 +131,7 @@ def soniox(audio, state, save, terms):
             if str(reason).endswith(("_balance_exhausted", "_budget_exhausted")):
                 # Forget the refused job but keep the upload, so the next run submits it again.
                 # Save first: if the delete is cut short, the next run still submits a new job.
-                save(job=None, submitted=False)
+                save(job=None, submitted=False, credit_exhausted=True)
                 soniox_delete(path)
                 raise OutOfCredit(reason)
             raise JobFailed(reason)
@@ -157,6 +164,7 @@ def sarvam_api(key, method, path, **kwargs):
 
 def sarvam(audio, state, save, terms):
     keys = json.loads(os.environ["SARVAM_API_KEYS"])  # label to key, in the order to try them
+    refused_credit = set(state.get("refused_credit", ())) & keys.keys()
     if not state.get("job"):
         params = {
             "model": state["model"],
@@ -178,11 +186,14 @@ def sarvam(audio, state, save, terms):
             except RequestError as exc:
                 if exc.status not in (402, 403):  # out of credit, or not a valid key
                     raise
+                refused_credit.add(label)
                 print(f"  {label}: {exc}")
                 continue
-            save(job=job, key=label)
+            refused_credit.discard(label)
+            save(job=job, key=label, refused_credit=sorted(refused_credit))
             break
         else:
+            save(refused_credit=[], credit_exhausted=True)
             raise OutOfCredit("no Sarvam key has credit")
     # Only the key that created a job can see it.
     job, key = state["job"], keys[state["key"]]
@@ -211,9 +222,18 @@ def sarvam(audio, state, save, terms):
                 sarvam_api(key, "POST", f"/{job}/start")
             except RequestError as exc:
                 if exc.status == 402:  # never started, so the next run can use another key
-                    save(job=None, uploaded=False, submitted=False)
+                    refused_credit.add(state["key"])
+                    exhausted = refused_credit == keys.keys()
+                    save(
+                        job=None, uploaded=False, submitted=False,
+                        refused_credit=[] if exhausted else sorted(refused_credit),
+                        credit_exhausted=exhausted or state.get("credit_exhausted", False),
+                    )
+                    if exhausted:
+                        raise OutOfCredit("no Sarvam key has credit") from None
+                    raise CreditFallback(exc.status) from None
                 raise
-        save(started=True)
+        save(started=True, refused_credit=[], credit_exhausted=False)
     for _ in range(POLLS):
         status = sarvam_api(key, "GET", f"/{job}/status")
         if status["job_state"] in ("Completed", "PartiallyCompleted", "Failed"):
