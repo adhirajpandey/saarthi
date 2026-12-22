@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -127,12 +127,8 @@ class AccountUnavailable(Exception):
     pass
 
 
-def ask(command, system, body, stop):
-    if stop.is_set():
-        raise AccountUnavailable
-    args = [arg.replace(PROMPT, system) for arg in command]
-    # Give each pass 15 minutes plus one second for every 30 input characters.
-    timeout = min(60 * 60, 15 * 60 + len(body) / 30)
+def call(args, body, timeout, stop):
+    """Run the model command once; return None if it takes too long."""
     with tempfile.TemporaryDirectory() as cwd, subprocess.Popen(
         args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", cwd=cwd, start_new_session=True,
@@ -155,13 +151,29 @@ def ask(command, system, body, stop):
                     process.communicate()
                     if stop.is_set():
                         raise AccountUnavailable from None
-                    raise ValueError("model command timed out") from None
+                    return None
+    return process.returncode, stdout, stderr
+
+
+def ask(command, system, body, stop):
+    if stop.is_set():
+        raise AccountUnavailable
+    args = [arg.replace(PROMPT, system) for arg in command]
+    # Give each try 5 minutes plus one second for every 200 input characters.
+    timeout = min(30 * 60, 5 * 60 + len(body) / 200)
+    output = call(args, body, timeout, stop)
+    if output is None:
+        print("model command timed out; retrying once", file=sys.stderr, flush=True)
+        output = call(args, body, timeout, stop)
+    if output is None:
+        raise ValueError("model command timed out")
+    returncode, stdout, stderr = output
     try:
         reply = json.loads(stdout)
     except ValueError:
         reply = None
     result = reply.get("result") if isinstance(reply, dict) else None
-    if process.returncode or not result or not isinstance(result, str) or reply.get("is_error"):
+    if returncode or not result or not isinstance(result, str) or reply.get("is_error"):
         if ACCOUNT_ERROR.search(f"{stderr}\n{result if isinstance(result, str) else stdout}"):
             stop.set()
             raise AccountUnavailable
@@ -229,6 +241,13 @@ def summarize(job, folder, command, prompts, writer, people, stop):
         return f"{recording['path']}: {exc}"
     print(f"{recording['path']}: summary written", flush=True)
     return None
+
+
+def report(future):
+    error = future.result()
+    if error:
+        print(error, file=sys.stderr)
+    return bool(error)
 
 
 def candidates(db, folder, args):
@@ -303,7 +322,7 @@ def run(db, folder, args, env):
     stop = Event()
     failed = False
     with locations as location_db, ThreadPoolExecutor(max_workers=args.workers) as pool:
-        pending = []
+        pending = set()
         for row, lines, digest, target, spans in candidates(db, folder, args):
             if stop.is_set():
                 break
@@ -325,20 +344,16 @@ def run(db, folder, args, env):
             if same:
                 fields["recorded_at_the_same_time"] = same
             fields["transcript"] = digest
-            pending.append(pool.submit(
+            pending.add(pool.submit(
                 summarize, (row, lines, fields, target), folder, command, prompts, writer, people,
                 stop,
             ))
             if len(pending) == args.workers:
-                error = pending.pop(0).result()
-                if error:
-                    print(error, file=sys.stderr)
-                    failed = True
-        for future in pending:
-            error = future.result()
-            if error:
-                print(error, file=sys.stderr)
-                failed = True
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    failed = report(future) or failed
+        for future in as_completed(pending):
+            failed = report(future) or failed
     if stop.is_set():
         print("The model account is out of quota or signed out.", file=sys.stderr)
     if state_dir := env.get("TRANSCRIPTION_STATE_DIR"):
