@@ -1,4 +1,5 @@
 """Send private WhatsApp alerts for recording issues that need intervention."""
+from __future__ import annotations
 
 import argparse
 import fcntl
