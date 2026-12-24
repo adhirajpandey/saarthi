@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # Ownership and runtime key groups
 ENV_OWNED_KEYS = frozenset(
@@ -85,6 +85,8 @@ BACKUP_ARTIFACT_CONFIG_KEYS = frozenset(
     }
 )
 
+BACKUP_DB_CONFIG_KEYS = frozenset({"DB_DUMP_DIR"})
+
 BACKUP_GDRIVE_CONFIG_KEYS = frozenset(
     {
         "GDRIVE_SOURCE",
@@ -121,6 +123,7 @@ CONFIG_OWNED_KEYS = (
     COMMON_CONFIG_KEYS
     | API_CONFIG_KEYS
     | BACKUP_ARTIFACT_CONFIG_KEYS
+    | BACKUP_DB_CONFIG_KEYS
     | BACKUP_GDRIVE_CONFIG_KEYS
     | SHIKARI_CONFIG_KEYS
     | RESTORE_DB_TEST_CONFIG_KEYS
@@ -128,7 +131,9 @@ CONFIG_OWNED_KEYS = (
 
 API_RUNTIME_CONFIG_KEYS = COMMON_CONFIG_KEYS | API_CONFIG_KEYS
 MCP_RUNTIME_CONFIG_KEYS = COMMON_CONFIG_KEYS
-BACKUP_DB_RUNTIME_CONFIG_KEYS = COMMON_CONFIG_KEYS | BACKUP_ARTIFACT_CONFIG_KEYS
+BACKUP_DB_RUNTIME_CONFIG_KEYS = (
+    COMMON_CONFIG_KEYS | BACKUP_ARTIFACT_CONFIG_KEYS | BACKUP_DB_CONFIG_KEYS
+)
 RESTORE_DB_TEST_RUNTIME_CONFIG_KEYS = (
     COMMON_CONFIG_KEYS | BACKUP_ARTIFACT_CONFIG_KEYS | RESTORE_DB_TEST_CONFIG_KEYS
 )
@@ -255,6 +260,9 @@ class WhatsAppSettings(BaseModel):
 
 class RuntimeSettings(BaseModel):
     """Base settings with shared logging configuration."""
+
+    # Validation errors are logged, and would otherwise quote secret values.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     log_level: str
     log_format: str
@@ -443,6 +451,7 @@ class BackupDbSettings(BackupArtifactSettings):
     vidwiz_db_url: str
     trackcrow_db_url: str
     smashdiary_db_url: str
+    db_dump_dir: str = Field(min_length=1)
 
 
 class RestoreDbTestSettings(BackupArtifactSettings):

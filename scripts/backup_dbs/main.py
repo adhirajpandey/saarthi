@@ -2,10 +2,13 @@
 
 import datetime
 import logging
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import TypedDict
+from urllib.parse import unquote, unquote_to_bytes
 
 import boto3
 
@@ -21,7 +24,8 @@ class DbBackupTarget(TypedDict):
     filename: str
     s3_bucket: str
     s3_prefix: str
-    # Extensions the schema depends on. A public-schema dump leaves them out
+    schemas: tuple[str, ...]
+    # Extensions the schemas depend on. A schema-limited dump leaves them out
     # unless named, and the dump would then fail to restore.
     extensions: tuple[str, ...]
 
@@ -33,6 +37,7 @@ def build_db_map(settings: BackupDbSettings) -> dict[str, DbBackupTarget]:
             "filename": settings.vidwiz_dump_filename,
             "s3_bucket": settings.backup_bucket,
             "s3_prefix": settings.vidwiz_s3_prefix,
+            "schemas": ("public",),
             # Trigram indexes back VidWiz's fuzzy search, and vector columns
             # store its embeddings.
             "extensions": ("pg_trgm", "vector"),
@@ -42,6 +47,7 @@ def build_db_map(settings: BackupDbSettings) -> dict[str, DbBackupTarget]:
             "filename": settings.trackcrow_dump_filename,
             "s3_bucket": settings.backup_bucket,
             "s3_prefix": settings.trackcrow_s3_prefix,
+            "schemas": ("public",),
             "extensions": (),
         },
         "smashdiary": {
@@ -49,26 +55,98 @@ def build_db_map(settings: BackupDbSettings) -> dict[str, DbBackupTarget]:
             "filename": settings.smashdiary_dump_filename,
             "s3_bucket": settings.backup_bucket,
             "s3_prefix": settings.smashdiary_s3_prefix,
+            # Drizzle records the applied migrations in its own schema.
+            "schemas": ("public", "drizzle"),
             "extensions": (),
         },
     }
 
 
-def run_pg_dump(out_file: Path, db_url: str, extensions: tuple[str, ...] = ()) -> None:
+def split_db_password(db_url: str) -> tuple[str, str | None]:
+    """Return the URL without its password, and the decoded password.
+
+    Follows libpq's URL rules, where the user info ends at the first "@" and may
+    contain "?" or "#". Errors never quote the URL.
+    """
+    scheme, separator, rest = db_url.partition("://")
+    if not separator or scheme not in ("postgres", "postgresql"):
+        raise ValueError("Database URL must start with postgres:// or postgresql://")
+
+    password: str | None = None
+    user_info, at_sign, location = rest.partition("@")
+    if at_sign:
+        user, colon, encoded_password = user_info.partition(":")
+        if colon:
+            password = encoded_password
+    else:
+        user, location = "", rest
+    # A second "@", or a "/" before the first, means part of an unencoded
+    # password would be read as the host.
+    if "@" in location or "/" in user_info and at_sign:
+        raise ValueError("Database URL needs its special characters percent-encoded")
+
+    base, question_mark, query = location.partition("?")
+    options = []
+    for option in query.split("&") if question_mark else []:
+        key, _, value = option.partition("=")
+        if unquote(key) == "password":
+            password = value
+        elif unquote(key) == "sslpassword":
+            raise ValueError("Database URL must not contain sslpassword")
+        else:
+            options.append(option)
+
+    safe_url = f"{scheme}://{user}{at_sign}{base}"
+    if options:
+        safe_url += "?" + "&".join(options)
+    if password is not None:
+        password = os.fsdecode(unquote_to_bytes(password))
+    return safe_url, password
+
+
+def prepare_dump_dir(dump_dir: Path) -> None:
+    dump_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dump_dir.chmod(0o700)
+
+
+def create_temp_dump(dump_dir: Path, filename: str) -> Path:
+    """Create an empty owner-only file beside the dump it will replace."""
+    descriptor, path = tempfile.mkstemp(prefix=f".{filename}-", suffix=".tmp", dir=dump_dir)
+    os.close(descriptor)
+    return Path(path)
+
+
+def run_pg_dump(
+    out_file: Path,
+    db_url: str,
+    extensions: tuple[str, ...] = (),
+    schemas: tuple[str, ...] = ("public",),
+) -> None:
+    safe_url, password = split_db_password(db_url)
+    env = os.environ.copy()
+    if password is not None:
+        env["PGPASSWORD"] = password
     cmd = [
         "pg_dump",
-        f"--dbname={db_url}",
-        "--schema=public",
+        f"--dbname={safe_url}",
+        "--no-password",
+        *(f"--schema={schema}" for schema in schemas),
         *(f"--extension={extension}" for extension in extensions),
         "--no-owner",
         "--no-privileges",
         f"--file={out_file}",
     ]
     logger.info("Running pg_dump for %s", out_file)
-    try:
-        subprocess.run(cmd, check=True)
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(f"pg_dump failed with exit code {exc.returncode}") from None
+    completed = subprocess.run(
+        cmd, check=False, env=env, stderr=subprocess.PIPE, text=True, errors="replace"
+    )
+    if completed.stderr:
+        stderr = completed.stderr.strip()
+        if password:
+            stderr = stderr.replace(password, "[redacted]")
+        logger.warning("pg_dump output: %s", stderr)
+    if completed.returncode != 0:
+        raise RuntimeError(f"pg_dump failed with exit code {completed.returncode}")
 
 
 def sanity_check(dump_file: Path) -> None:
@@ -143,6 +221,8 @@ def main() -> int:
         settings = get_backup_db_settings()
         setup_logging(settings.logging_settings(), include_file=False)
         db_map = build_db_map(settings)
+        dump_dir = Path(settings.db_dump_dir)
+        prepare_dump_dir(dump_dir)
 
         created_files: list[Path] = []
         success = True
@@ -153,21 +233,33 @@ def main() -> int:
                 logger.info(msg.strip())
                 output_lines.append(msg)
 
-                dump_path = Path(f"{db_conf['filename']}.sql")
-                created_files.append(dump_path)
+                dump_path = dump_dir / f"{db_conf['filename']}.sql"
                 try:
-                    run_pg_dump(dump_path, db_conf["url"], db_conf["extensions"])
+                    temp_path = create_temp_dump(dump_dir, db_conf["filename"])
+                    created_files.append(temp_path)
+                    run_pg_dump(
+                        temp_path, db_conf["url"], db_conf["extensions"], db_conf["schemas"]
+                    )
                     output_lines.append("Running pg_dump command...")
 
-                    sanity_check(dump_path)
+                    sanity_check(temp_path)
                     output_lines.append("Sanity check passed")
 
-                    upload_to_s3(
-                        local_file=dump_path,
-                        bucket=db_conf["s3_bucket"],
-                        prefix=db_conf["s3_prefix"],
-                        settings=settings,
-                    )
+                    # Before the upload, so a failed upload still leaves the new dump here.
+                    temp_path.replace(dump_path)
+                    logger.info("Kept newest dump at %s", dump_path)
+
+                    try:
+                        upload_to_s3(
+                            local_file=dump_path,
+                            bucket=db_conf["s3_bucket"],
+                            prefix=db_conf["s3_prefix"],
+                            settings=settings,
+                        )
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"upload failed, new dump kept on disk: {exc}"
+                        ) from exc
                     output_lines.append(
                         f"Uploading to s3://{db_conf['s3_bucket']}/{db_conf['s3_prefix']}/..."
                     )

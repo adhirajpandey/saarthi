@@ -672,6 +672,31 @@ def test_backup_db_settings_ignore_restore_only_config_keys(runtime_config, monk
     settings = get_backup_db_settings()
 
     assert settings.vidwiz_db_url == "postgres://vidwiz"
+    assert settings.db_dump_dir == "data/db-dumps"
+
+
+@pytest.mark.parametrize("get_settings", [get_backup_db_settings, get_restore_db_test_settings])
+def test_database_settings_errors_do_not_quote_secrets(
+    runtime_config, monkeypatch, get_settings
+) -> None:
+    runtime_config()
+    for key in ("VIDWIZ_DB_URL", "TRACKCROW_DB_URL", "SMASHDIARY_DB_URL", "RESTORE_PG_PASSWORD"):
+        monkeypatch.setenv(key, "fake-pass")
+    monkeypatch.delenv("AWS_ACCESS_KEY", raising=False)
+
+    with pytest.raises(ValueError, match="aws_access_key") as error:
+        get_settings()
+
+    assert "input_value" not in str(error.value)
+    assert "fake-pass" not in str(error.value)
+
+
+def test_backup_db_settings_require_dump_dir(runtime_config) -> None:
+    cfg = runtime_config()
+    del cfg["DB_DUMP_DIR"]
+
+    with pytest.raises(ValueError, match="DB_DUMP_DIR"):
+        get_backup_db_settings()
 
 
 def test_api_settings_reject_non_positive_health_cache_ttl(runtime_config) -> None:
