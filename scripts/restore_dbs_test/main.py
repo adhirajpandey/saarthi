@@ -307,7 +307,12 @@ def main() -> int:
                 containers.append(container_name)
 
                 try:
-                    key = latest_key(s3_client, db_conf["s3_bucket"], db_conf["s3_prefix"])
+                    # The full folder and name, so a sibling folder with a longer name cannot match.
+                    key = latest_key(
+                        s3_client,
+                        db_conf["s3_bucket"],
+                        f"{db_conf['s3_prefix']}/{db_conf['filename']}-",
+                    )
                     if not key:
                         raise RuntimeError(
                             f"No backup found in s3://{db_conf['s3_bucket']}/{db_conf['s3_prefix']}"

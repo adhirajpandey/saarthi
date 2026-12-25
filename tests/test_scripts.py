@@ -170,7 +170,10 @@ def test_build_db_map_uses_settings_values() -> None:
     assert db_map["smashdiary"]["schemas"] == ("public", "drizzle")
 
 
-def _fake_pg_dump(monkeypatch, *, returncode: int = 0, stderr: str = "", body: str = "dump"):
+NEW_DUMP = "new\n-- PostgreSQL database dump complete\n"
+
+
+def _fake_pg_dump(monkeypatch, *, returncode: int = 0, stderr: str = "", body: str = NEW_DUMP):
     """Replace pg_dump, and return the recorded (command, options) calls."""
     calls: list[tuple[list[str], dict]] = []
 
@@ -215,6 +218,8 @@ def test_run_pg_dump_includes_named_schemas_and_extensions(monkeypatch, tmp_path
             "p&w",
         ),
         ("postgresql://user:old@db/app?p%61ssword=new", "postgresql://user@db/app", "new"),
+        ("postgresql://user@db/app? password=new", "postgresql://user@db/app", "new"),
+        ("postgresql://user@db/app?password =new", "postgresql://user@db/app", "new"),
         ("postgresql://user@db/app", "postgresql://user@db/app", None),
         ("postgresql:///app?host=/run/pg", "postgresql:///app?host=/run/pg", None),
     ],
@@ -659,6 +664,7 @@ def test_backup_dbs_main_exit_code_and_notification_title(monkeypatch, tmp_path:
 def test_run_pg_dump_passes_password_only_through_environment(
     monkeypatch, tmp_path: Path, caplog
 ) -> None:
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "other")
     calls = _fake_pg_dump(
         monkeypatch, returncode=2, stderr='pg_dump: error: rejected "top secret" for user'
     )
@@ -669,6 +675,7 @@ def test_run_pg_dump_passes_password_only_through_environment(
     command, options = calls[0]
     assert str(error.value) == "pg_dump failed with exit code 2"
     assert options["env"]["PGPASSWORD"] == "top secret"
+    assert "AWS_SECRET_ACCESS_KEY" not in options["env"]
     assert "--dbname=postgresql://user@db.example/app" in command
     assert not any("secret" in arg for arg in command)
     assert 'rejected "[redacted]" for user' in caplog.text
@@ -694,7 +701,7 @@ def test_backup_dbs_main_keeps_newest_dumps_owner_only(monkeypatch, tmp_path: Pa
     old_dump = dump_dir / "vidwiz-custom.sql"
     old_dump.write_text("old", encoding="utf-8")
     old_dump.chmod(0o644)
-    _fake_pg_dump(monkeypatch, body="new")
+    _fake_pg_dump(monkeypatch)
     uploads: list[tuple[str, str]] = []
 
     exit_code, _ = _run_backup_main(
@@ -707,15 +714,15 @@ def test_backup_dbs_main_keeps_newest_dumps_owner_only(monkeypatch, tmp_path: Pa
 
     names = ["smashdiary-custom.sql", "trackcrow-custom.sql", "vidwiz-custom.sql"]
     assert exit_code == 0
-    assert sorted(uploads) == [(name, "new") for name in names]
+    assert sorted(uploads) == [(name, NEW_DUMP) for name in names]
     assert sorted(path.name for path in dump_dir.iterdir()) == names
     assert stat.S_IMODE(dump_dir.stat().st_mode) == 0o700
     for name in names:
-        assert (dump_dir / name).read_text(encoding="utf-8") == "new"
+        assert (dump_dir / name).read_text(encoding="utf-8") == NEW_DUMP
         assert stat.S_IMODE((dump_dir / name).stat().st_mode) == 0o600
 
 
-@pytest.mark.parametrize("dump", [{"returncode": 1, "body": "partial"}, {"body": ""}])
+@pytest.mark.parametrize("dump", [{"returncode": 1, "body": "partial"}, {"body": ""}, {"body": "cut short"}])
 def test_backup_dbs_main_keeps_last_good_dump_when_dump_fails(
     monkeypatch, tmp_path: Path, dump: dict
 ) -> None:
@@ -740,7 +747,7 @@ def test_backup_dbs_main_keeps_last_good_dump_when_dump_fails(
 def test_backup_dbs_main_keeps_new_dump_when_upload_fails(monkeypatch, tmp_path: Path) -> None:
     old_dump = tmp_path / "vidwiz-custom.sql"
     old_dump.write_text("old", encoding="utf-8")
-    _fake_pg_dump(monkeypatch, body="new")
+    _fake_pg_dump(monkeypatch)
 
     def fail_upload(**_kwargs) -> None:
         raise RuntimeError("bucket unavailable")
@@ -750,7 +757,7 @@ def test_backup_dbs_main_keeps_new_dump_when_upload_fails(monkeypatch, tmp_path:
     )
 
     assert exit_code == 1
-    assert old_dump.read_text(encoding="utf-8") == "new"
+    assert old_dump.read_text(encoding="utf-8") == NEW_DUMP
     assert len(list(tmp_path.iterdir())) == 3
     assert (
         "Backup failed for vidwiz: upload failed, new dump kept on disk: bucket unavailable"
@@ -909,7 +916,13 @@ def test_restore_dbs_test_main_exit_code_and_notification_title(monkeypatch) -> 
             return object()
 
     monkeypatch.setattr("scripts.restore_dbs_test.main.boto3.Session", lambda **_: FakeSession())
-    monkeypatch.setattr("scripts.restore_dbs_test.main.latest_key", lambda *_: "db/vidwiz/vidwiz-custom-1710000020.sql")
+    prefixes: list[str] = []
+
+    def fake_latest_key(_client, _bucket: str, prefix: str) -> str:
+        prefixes.append(prefix)
+        return "db/vidwiz/vidwiz-custom-1710000020.sql"
+
+    monkeypatch.setattr("scripts.restore_dbs_test.main.latest_key", fake_latest_key)
     monkeypatch.setattr(
         "scripts.restore_dbs_test.main.download_backup",
         lambda *_args: downloads.append(_args[3]),
@@ -932,6 +945,8 @@ def test_restore_dbs_test_main_exit_code_and_notification_title(monkeypatch) -> 
     assert observed["success"] is False
     assert observed["title"] == "DB Restore Verification Failed"
     assert downloads == [run_dir / "vidwiz" / "vidwiz-custom-1710000020.sql"]
+    # Must not match a sibling folder with a longer name.
+    assert prefixes == ["db/vidwiz/vidwiz-custom-"]
 
     observed.clear()
     downloads.clear()

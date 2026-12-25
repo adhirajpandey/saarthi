@@ -18,6 +18,10 @@ from shared.settings import BackupDbSettings, get_backup_db_settings
 
 logger = logging.getLogger(__name__)
 
+# All that pg_dump needs from the job, whose environment also holds other secrets.
+PG_DUMP_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ")
+DUMP_END = b"-- PostgreSQL database dump complete"
+
 
 class DbBackupTarget(TypedDict):
     url: str
@@ -89,9 +93,11 @@ def split_db_password(db_url: str) -> tuple[str, str | None]:
     options = []
     for option in query.split("&") if question_mark else []:
         key, _, value = option.partition("=")
-        if unquote(key) == "password":
+        # libpq ignores spaces around the key.
+        key = unquote(key).strip()
+        if key == "password":
             password = value
-        elif unquote(key) == "sslpassword":
+        elif key == "sslpassword":
             raise ValueError("Database URL must not contain sslpassword")
         else:
             options.append(option)
@@ -123,7 +129,7 @@ def run_pg_dump(
     schemas: tuple[str, ...] = ("public",),
 ) -> None:
     safe_url, password = split_db_password(db_url)
-    env = os.environ.copy()
+    env = {name: os.environ[name] for name in PG_DUMP_ENV if name in os.environ}
     if password is not None:
         env["PGPASSWORD"] = password
     cmd = [
@@ -152,6 +158,11 @@ def run_pg_dump(
 def sanity_check(dump_file: Path) -> None:
     if not dump_file.exists() or dump_file.stat().st_size == 0:
         raise RuntimeError(f"Dump failed: {dump_file} missing or empty")
+    # pg_dump writes this last, so a dump without it was cut short.
+    with dump_file.open("rb") as file:
+        file.seek(max(0, dump_file.stat().st_size - 1024))
+        if DUMP_END not in file.read():
+            raise RuntimeError(f"Dump failed: {dump_file} is incomplete")
 
     logger.info("Sanity check passed for %s", dump_file)
 
