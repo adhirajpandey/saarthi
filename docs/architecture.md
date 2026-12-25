@@ -291,8 +291,15 @@ GDrive backup, and Shikari runtimes.
 - SMTP email
 - WhatsApp via the existing wacli sync process's Unix socket
 
-API, MCP, and operational scripts reuse the same boolean sender. Each send
-opens a connection to `WHATSAPP_SOCKET_PATH` and exchanges one JSON request
+MCP and the operational scripts send personal messages through
+`shared/notifications/notify.py`. It tries WhatsApp once. If WhatsApp refuses
+the message or doesn't confirm it, and `EMAIL_ENABLED` is true, it emails
+`NOTIFICATION_EMAIL_RECIPIENT`. The result names the channel that accepted the
+message. If neither did, it says whether WhatsApp may still have sent it, so a
+caller that retries can avoid a duplicate. Geofence messages don't use this
+fallback, because they already send email alongside WhatsApp.
+
+Each WhatsApp send opens a connection to `WHATSAPP_SOCKET_PATH` and exchanges one JSON request
 and response using wacli's internal version-1 protocol. The adapter matches
 Habitat's pinned source commit `97e14efdf91a7c9de1b68845321eb6355943b5f5`.
 Protocol compatibility needs verification before a wacli upgrade.
@@ -300,9 +307,11 @@ Protocol compatibility needs verification before a wacli upgrade.
 The default timeout is 60 seconds, with five seconds reserved for the
 response. Wacli runs with `--send-spacing 1s` so queued sends honor their
 deadlines. Success requires explicit `ok: true` and `sent: true`. A storage
-warning after acceptance remains successful. The adapter does not retry
-rejections, connection failures, or ambiguous timeouts, and excludes message
-bodies, recipients, and raw provider errors from logs.
+warning after acceptance remains successful. A failed connection or an
+explicit refusal counts as failed. A timeout, a broken response, or a refusal
+saying the message may still have gone through counts as unknown. The adapter
+does not retry, and excludes message bodies, recipients, and raw provider
+errors from logs.
 
 Saarthi mounts the wacli store directory read-only. This lets new connections
 reach the replacement socket after wacli restarts. Wacli owns the paired

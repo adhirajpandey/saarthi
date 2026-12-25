@@ -44,6 +44,11 @@ Notification failure does not change the backup or restore exit code.
 Acceptance by WhatsApp counts as success even if wacli cannot store local
 history. The sender does not automatically retry an unconfirmed send.
 
+If WhatsApp refuses or doesn't confirm a message and `EMAIL_ENABLED` is
+`True`, the message goes by email to `NOTIFICATION_EMAIL_RECIPIENT` instead.
+Settings then also require that recipient and the `SMTP_*` values. After an
+ambiguous timeout the message can arrive on both channels.
+
 The cron container mounts the wacli store read-only. Host-side
 `restore-dbs-test` uses the host socket directly and needs a user with access
 to that socket. Host configuration is described in

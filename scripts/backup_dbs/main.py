@@ -13,7 +13,7 @@ from urllib.parse import unquote, unquote_to_bytes
 import boto3
 
 from shared.logging import setup_logging
-from shared.notifications.whatsapp import send_whatsapp_message
+from shared.notifications.notify import notify
 from shared.settings import BackupDbSettings, get_backup_db_settings
 
 logger = logging.getLogger(__name__)
@@ -217,12 +217,9 @@ def _dispatch_notifications(
         return
     try:
         summary = _build_whatsapp_summary(title, output_lines, success)
-        send_whatsapp_message(
-            message=summary,
-            whatsapp_settings=settings.whatsapp_settings_for_scripts(),
-        )
+        notify(summary, settings.notification_settings())
     except Exception as exc:
-        logger.error("Failed to dispatch WhatsApp backup notification: %s", exc)
+        logger.error("Failed to dispatch backup notification: %s", exc)
 
 
 def main() -> int:

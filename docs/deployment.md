@@ -31,6 +31,10 @@ cp .env.example .env
   configure `WHATSAPP_TARGET_PERSONAL`, and set `WHATSAPP_SOCKET_PATH` to
   `/srv/appdata/wacli/store/.send.sock`. Keep `WHATSAPP_TIMEOUT_SECONDS=60`.
   Enabled settings require a timeout greater than five seconds.
+- Set `NOTIFICATION_EMAIL_RECIPIENT` to the mailbox that gets a personal
+  message when WhatsApp fails. The key must exist in `config.py`. It needs a
+  value, along with the `SMTP_*` values in `.env`, when `WHATSAPP_ENABLED` and
+  `EMAIL_ENABLED` are both true. Startup fails without them.
 - Use canonical recipient JIDs, such as `15550001111@s.whatsapp.net` for a
   personal number or an exact group JID ending in `@g.us`. Remove the legacy
   `whatsapp:` prefix.
@@ -212,7 +216,8 @@ repeating an unconfirmed send because a timeout can occur after acceptance.
 To disable WhatsApp, set `WHATSAPP_ENABLED=False` in Shed's Saarthi
 `config.py`, then restart API and MCP with the command above. The MCP send
 tool disappears, and subsequent script runs skip WhatsApp notifications.
-Retain email for geofence notifications.
+Retain email for geofence notifications. The email fallback for personal
+messages is off too, because nothing is sent.
 
 After host loss, recover Saarthi with WhatsApp disabled until wacli is paired
 and sync is running. The wacli store is outside the existing backups.

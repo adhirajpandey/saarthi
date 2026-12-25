@@ -8,7 +8,7 @@ from time import time
 
 import pytest
 
-from shared.notifications.whatsapp import send_whatsapp_message, whatsapp_available
+from shared.notifications.whatsapp import SendStatus, send_whatsapp, send_whatsapp_message, whatsapp_available
 from shared.settings import WhatsAppSettings
 
 
@@ -72,20 +72,22 @@ def test_text_protocol_preserves_unicode_and_multiline_message(socket_server):
     assert int((before + 55) * 1000) <= request["deadline_unix_ms"] <= int((time() + 55) * 1000)
 
 
-@pytest.mark.parametrize("response,accepted", [
-    ({"ok": True, "sent": True}, True),
-    ({"ok": True, "sent": True, "store_warning": "private database details"}, True),
-    ({"ok": False, "error": "private recipient details"}, False),
-    ({"ok": True, "sent": False}, False),
-    ({"ok": True}, False),
-    ({"ok": "true", "sent": True}, False),
-    ({"ok": True, "sent": 1}, False),
-    ([], False),
-    (None, False),
+@pytest.mark.parametrize("response,status", [
+    ({"ok": True, "sent": True}, SendStatus.ACCEPTED),
+    ({"ok": True, "sent": True, "store_warning": "private database details"}, SendStatus.ACCEPTED),
+    ({"ok": False, "error": "private recipient details"}, SendStatus.FAILED),
+    ({"ok": False}, SendStatus.FAILED),
+    ({"ok": False, "error": "private: may still have gone through; check"}, SendStatus.UNKNOWN),
+    ({"ok": True, "sent": False}, SendStatus.UNKNOWN),
+    ({"ok": True}, SendStatus.UNKNOWN),
+    ({"ok": "true", "sent": True}, SendStatus.UNKNOWN),
+    ({"ok": True, "sent": 1}, SendStatus.UNKNOWN),
+    ([], SendStatus.UNKNOWN),
+    (None, SendStatus.UNKNOWN),
 ])
-def test_requires_explicit_acceptance_without_retry(socket_server, response, accepted, caplog):
+def test_requires_explicit_acceptance_without_retry(socket_server, response, status, caplog):
     with socket_server([json.dumps(response).encode() + b"\n"]) as (settings, requests):
-        assert send_whatsapp_message("private body", settings) is accepted
+        assert send_whatsapp("private body", settings) is status
     assert len(requests) == 1
     assert "private" not in caplog.text
     assert settings.target not in caplog.text
@@ -96,7 +98,7 @@ def test_requires_explicit_acceptance_without_retry(socket_server, response, acc
 ])
 def test_invalid_or_incomplete_response(socket_server, chunks):
     with socket_server(chunks) as (settings, requests):
-        assert send_whatsapp_message("hello", settings) is False
+        assert send_whatsapp("hello", settings) is SendStatus.UNKNOWN
     assert len(requests) == 1
 
 
@@ -108,6 +110,7 @@ def test_response_can_finish_at_eof(socket_server):
 def test_missing_socket(test_workspace, monkeypatch):
     monkeypatch.setattr("shared.notifications.whatsapp.socket", socket)
     settings = WhatsAppSettings(socket_path=str(test_workspace / "absent.sock"), target="15550001111@s.whatsapp.net", timeout_seconds=60)
+    assert send_whatsapp("hello", settings) is SendStatus.FAILED
     assert send_whatsapp_message("hello", settings) is False
     assert whatsapp_available(settings.socket_path) is False
 
@@ -121,7 +124,7 @@ def test_deadline_is_shared_by_all_reads(socket_server, monkeypatch, caplog):
     ticks = iter([0, 0, 0, 61, 61])
     monkeypatch.setattr("shared.notifications.whatsapp.monotonic", lambda: next(ticks))
     with socket_server([]) as (settings, requests):
-        assert send_whatsapp_message("private body", settings) is False
+        assert send_whatsapp("private body", settings) is SendStatus.UNKNOWN
     assert len(requests) == 1
     assert "TimeoutError" in caplog.text
     assert "private body" not in caplog.text

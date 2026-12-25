@@ -42,6 +42,8 @@ ENV_OWNED_KEYS = frozenset(
     }
 )
 
+SMTP_ENV_KEYS = frozenset({"SMTP_EMAIL", "SMTP_APP_PASSWORD", "SMTP_HOST", "SMTP_PORT"})
+
 COMMON_CONFIG_KEYS = frozenset(
     {
         "LOG_LEVEL",
@@ -49,6 +51,7 @@ COMMON_CONFIG_KEYS = frozenset(
         "LOG_DATE_FORMAT",
         "LOG_FILE",
         "EMAIL_ENABLED",
+        "NOTIFICATION_EMAIL_RECIPIENT",
         "WHATSAPP_ENABLED",
         "WHATSAPP_SOCKET_PATH",
         "WHATSAPP_TARGET_FAMILY",
@@ -258,6 +261,14 @@ class WhatsAppSettings(BaseModel):
     timeout_seconds: int = Field(gt=5)
 
 
+class NotificationSettings(BaseModel):
+    """Personal WhatsApp target, and the mailbox to use when WhatsApp fails."""
+
+    whatsapp: WhatsAppSettings
+    smtp: SmtpSettings | None = None
+    email_recipient: str | None = None
+
+
 class RuntimeSettings(BaseModel):
     """Base settings with shared logging configuration."""
 
@@ -274,6 +285,11 @@ class RuntimeSettings(BaseModel):
     whatsapp_target_family: str | None = None
     whatsapp_target_personal: str | None = None
     whatsapp_timeout_seconds: int
+    notification_email_recipient: str | None = None
+    smtp_email: str | None = None
+    smtp_app_password: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int | None = None
 
     def logging_settings(self) -> LoggingSettings:
         return LoggingSettings(
@@ -293,6 +309,45 @@ class RuntimeSettings(BaseModel):
                 if target and target.startswith("whatsapp:"):
                     raise ValueError("WhatsApp targets must not contain the legacy whatsapp: prefix")
 
+    def _validate_smtp(self) -> None:
+        if not self.smtp_email:
+            raise ValueError("SMTP_EMAIL is required when EMAIL_ENABLED is true")
+        if not self.smtp_app_password:
+            raise ValueError("SMTP_APP_PASSWORD is required when EMAIL_ENABLED is true")
+        if not self.smtp_host:
+            raise ValueError("SMTP_HOST is required when EMAIL_ENABLED is true")
+        if self.smtp_port is None:
+            raise ValueError("SMTP_PORT is required when EMAIL_ENABLED is true")
+
+    def _validate_personal_notifications(self) -> None:
+        self._validate_whatsapp_transport()
+        if not self.whatsapp_enabled:
+            return
+        if not self.whatsapp_target_personal:
+            raise ValueError("WHATSAPP_TARGET_PERSONAL is required when WHATSAPP_ENABLED is true")
+        if self.email_enabled:
+            if not self.notification_email_recipient:
+                raise ValueError(
+                    "NOTIFICATION_EMAIL_RECIPIENT is required when "
+                    "WHATSAPP_ENABLED and EMAIL_ENABLED are true"
+                )
+            self._validate_smtp()
+
+    def smtp_settings(self) -> SmtpSettings:
+        if (
+            not self.smtp_email
+            or not self.smtp_app_password
+            or not self.smtp_host
+            or self.smtp_port is None
+        ):
+            raise ValueError("SMTP settings are not configured")
+        return SmtpSettings(
+            email=self.smtp_email,
+            app_password=self.smtp_app_password,
+            host=self.smtp_host,
+            port=self.smtp_port,
+        )
+
     def _build_whatsapp_settings(self, target: str | None) -> WhatsAppSettings:
         if not self.whatsapp_socket_path or not target:
             raise ValueError("WhatsApp settings are not configured")
@@ -308,6 +363,14 @@ class RuntimeSettings(BaseModel):
     def whatsapp_settings_for_scripts(self) -> WhatsAppSettings:
         return self._build_whatsapp_settings(self.whatsapp_target_personal)
 
+    def notification_settings(self) -> NotificationSettings:
+        """Personal messages: WhatsApp first, then email when EMAIL_ENABLED is true."""
+        return NotificationSettings(
+            whatsapp=self._build_whatsapp_settings(self.whatsapp_target_personal),
+            smtp=self.smtp_settings() if self.email_enabled else None,
+            email_recipient=self.notification_email_recipient,
+        )
+
 
 # Runtime settings models
 class ScriptNotificationSettings(RuntimeSettings):
@@ -315,9 +378,7 @@ class ScriptNotificationSettings(RuntimeSettings):
 
     @model_validator(mode="after")
     def _validate_script_whatsapp_config(self) -> "ScriptNotificationSettings":
-        self._validate_whatsapp_transport()
-        if self.whatsapp_enabled and not self.whatsapp_target_personal:
-            raise ValueError("WHATSAPP_TARGET_PERSONAL is required when WHATSAPP_ENABLED is true")
+        self._validate_personal_notifications()
         return self
 
 
@@ -336,10 +397,6 @@ class ApiSettings(RuntimeSettings):
     geofence_whatsapp_exited_template: str
     geofence_updates_recipient: str
     geofence_sender_name: str | None
-    smtp_email: str | None = None
-    smtp_app_password: str | None = None
-    smtp_host: str | None = None
-    smtp_port: int | None = None
 
     @model_validator(mode="after")
     def _validate_api_notification_channels(self) -> "ApiSettings":
@@ -349,33 +406,11 @@ class ApiSettings(RuntimeSettings):
                 "EMAIL_ENABLED or WHATSAPP_ENABLED"
             )
         if self.email_enabled:
-            if not self.smtp_email:
-                raise ValueError("SMTP_EMAIL is required when EMAIL_ENABLED is true")
-            if not self.smtp_app_password:
-                raise ValueError("SMTP_APP_PASSWORD is required when EMAIL_ENABLED is true")
-            if not self.smtp_host:
-                raise ValueError("SMTP_HOST is required when EMAIL_ENABLED is true")
-            if self.smtp_port is None:
-                raise ValueError("SMTP_PORT is required when EMAIL_ENABLED is true")
+            self._validate_smtp()
         self._validate_whatsapp_transport()
         if self.whatsapp_enabled and self.geofence_whatsapp_enabled and not self.whatsapp_target_family:
             raise ValueError("WHATSAPP_TARGET_FAMILY is required when WHATSAPP_ENABLED is true")
         return self
-
-    def smtp_settings(self) -> SmtpSettings:
-        if (
-            not self.smtp_email
-            or not self.smtp_app_password
-            or not self.smtp_host
-            or self.smtp_port is None
-        ):
-            raise ValueError("SMTP settings are not configured")
-        return SmtpSettings(
-            email=self.smtp_email,
-            app_password=self.smtp_app_password,
-            host=self.smtp_host,
-            port=self.smtp_port,
-        )
 
 
 class McpSettings(RuntimeSettings):
@@ -392,17 +427,12 @@ class McpSettings(RuntimeSettings):
 
     @model_validator(mode="after")
     def _validate_mcp_config(self) -> "McpSettings":
-        self._validate_whatsapp_transport()
-        if self.whatsapp_enabled and not self.whatsapp_target_personal:
-            raise ValueError("WHATSAPP_TARGET_PERSONAL is required for the MCP server")
+        self._validate_personal_notifications()
         if not self.trackcrow_db_url:
             raise ValueError("TRACKCROW_DB_URL is required for the MCP server")
         if not self.trackcrow_mcp_user_uuid:
             raise ValueError("TRACKCROW_MCP_USER_UUID is required for the MCP server")
         return self
-
-    def whatsapp_settings_for_mcp(self) -> WhatsAppSettings:
-        return self._build_whatsapp_settings(self.whatsapp_target_personal)
 
 
 class CloudflareSettings(RuntimeSettings):
@@ -541,8 +571,9 @@ def get_restore_db_test_settings() -> RestoreDbTestSettings:
 
 
 def get_recording_alert_whatsapp_settings() -> WhatsAppSettings | None:
-    """Read only the repository settings needed for personal recording alerts."""
+    """Read only the settings needed for personal recording alerts."""
     values = _load_repo_config_values(COMMON_CONFIG_KEYS - {"WHATSAPP_TARGET_FAMILY"})
+    values |= {key: value for key, value in _collect_env_values().items() if key in SMTP_ENV_KEYS}
     settings = ScriptNotificationSettings.model_validate(
         {key.lower(): value for key, value in values.items()}
     )

@@ -22,7 +22,11 @@ def test_send_email_success(monkeypatch) -> None:
             observed["sender"] = sender
             observed["recipient"] = recipient
 
-    monkeypatch.setattr("shared.notifications.email.smtplib.SMTP_SSL", lambda *_: _FakeServer())
+    def _connect(host: str, port: int, timeout: float) -> _FakeServer:
+        assert timeout > 0  # Without one, a silent server would hang the job.
+        return _FakeServer()
+
+    monkeypatch.setattr("shared.notifications.email.smtplib.SMTP_SSL", _connect)
 
     sent = send_email(
         recipient="alerts@example.com",

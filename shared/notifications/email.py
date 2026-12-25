@@ -8,6 +8,7 @@ from email.mime.text import MIMEText
 from shared.settings import SmtpSettings
 
 logger = logging.getLogger(__name__)
+_TIMEOUT_SECONDS = 30
 
 
 def send_email(
@@ -28,7 +29,9 @@ def send_email(
         message["Subject"] = subject
         message.attach(MIMEText(body, "plain"))
 
-        with smtplib.SMTP_SSL(smtp_settings.host, smtp_settings.port) as server:
+        with smtplib.SMTP_SSL(
+            smtp_settings.host, smtp_settings.port, timeout=_TIMEOUT_SECONDS
+        ) as server:
             server.login(smtp_settings.email, smtp_settings.app_password)
             server.sendmail(smtp_settings.email, recipient, message.as_string())
 

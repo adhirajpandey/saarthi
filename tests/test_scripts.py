@@ -66,6 +66,11 @@ def _runtime_kwargs(**overrides):
         "whatsapp_target_family": cfg["WHATSAPP_TARGET_FAMILY"],
         "whatsapp_target_personal": cfg["WHATSAPP_TARGET_PERSONAL"],
         "whatsapp_timeout_seconds": cfg["WHATSAPP_TIMEOUT_SECONDS"],
+        "notification_email_recipient": "owner@example.com",
+        "smtp_email": "smtp@example.com",
+        "smtp_app_password": "secret-password",
+        "smtp_host": "smtp.example.com",
+        "smtp_port": 465,
     }
     data.update(overrides)
     return data
@@ -491,7 +496,7 @@ def test_dispatch_notifications_sends_whatsapp_summary(monkeypatch) -> None:
 
     calls = {"wa": 0}
 
-    monkeypatch.setattr("scripts.backup_dbs.main.send_whatsapp_message", lambda **_: calls.__setitem__("wa", calls["wa"] + 1))
+    monkeypatch.setattr("scripts.backup_dbs.main.notify", lambda *_: calls.__setitem__("wa", calls["wa"] + 1))
 
     _dispatch_notifications(
         settings=settings,
@@ -507,7 +512,7 @@ def test_restore_dispatch_notifications_sends_whatsapp_summary(monkeypatch) -> N
     settings = _restore_db_test_settings()
     calls = {"wa": 0}
 
-    monkeypatch.setattr("scripts.restore_dbs_test.main.send_whatsapp_message", lambda **_: calls.__setitem__("wa", calls["wa"] + 1))
+    monkeypatch.setattr("scripts.restore_dbs_test.main.notify", lambda *_: calls.__setitem__("wa", calls["wa"] + 1))
 
     dispatch_restore_notifications(
         settings=settings,
@@ -523,16 +528,16 @@ def test_dispatch_notifications_skip_whatsapp_when_disabled(monkeypatch) -> None
     calls = {"db": 0, "gdrive": 0, "restore": 0}
 
     monkeypatch.setattr(
-        "scripts.backup_dbs.main.send_whatsapp_message",
-        lambda **_: calls.__setitem__("db", calls["db"] + 1),
+        "scripts.backup_dbs.main.notify",
+        lambda *_: calls.__setitem__("db", calls["db"] + 1),
     )
     monkeypatch.setattr(
-        "scripts.backup_gdrive.main.send_whatsapp_message",
-        lambda **_: calls.__setitem__("gdrive", calls["gdrive"] + 1),
+        "scripts.backup_gdrive.main.notify",
+        lambda *_: calls.__setitem__("gdrive", calls["gdrive"] + 1),
     )
     monkeypatch.setattr(
-        "scripts.restore_dbs_test.main.send_whatsapp_message",
-        lambda **_: calls.__setitem__("restore", calls["restore"] + 1),
+        "scripts.restore_dbs_test.main.notify",
+        lambda *_: calls.__setitem__("restore", calls["restore"] + 1),
     )
 
     disabled = {
@@ -562,13 +567,13 @@ def test_dispatch_notifications_skip_whatsapp_when_disabled(monkeypatch) -> None
     assert calls == {"db": 0, "gdrive": 0, "restore": 0}
 
 
-def test_dispatch_notifications_logs_whatsapp_failure(monkeypatch, caplog) -> None:
+def test_dispatch_notifications_logs_failure(monkeypatch, caplog) -> None:
     settings = _backup_db_settings()
 
-    def _raise_error(**_kwargs) -> None:
-        raise RuntimeError("WhatsApp unavailable")
+    def _raise_error(*_args) -> None:
+        raise RuntimeError("no channel")
 
-    monkeypatch.setattr("scripts.backup_dbs.main.send_whatsapp_message", _raise_error)
+    monkeypatch.setattr("scripts.backup_dbs.main.notify", _raise_error)
 
     _dispatch_notifications(
         settings=settings,
@@ -577,7 +582,7 @@ def test_dispatch_notifications_logs_whatsapp_failure(monkeypatch, caplog) -> No
         success=False,
     )
 
-    assert "Failed to dispatch WhatsApp backup notification" in caplog.text
+    assert "Failed to dispatch backup notification" in caplog.text
 
 
 def test_build_whatsapp_summary_is_concise() -> None:
@@ -683,14 +688,13 @@ def test_run_pg_dump_passes_password_only_through_environment(
 
 
 def _run_backup_main(monkeypatch, settings: BackupDbSettings, upload=lambda **_: None):
-    """Run the job with a fake upload and WhatsApp, and return (exit code, messages)."""
+    """Run the job with a fake upload and notifier, and return (exit code, messages)."""
     messages: list[str] = []
     monkeypatch.setattr("scripts.backup_dbs.main.get_backup_db_settings", lambda: settings)
     monkeypatch.setattr("scripts.backup_dbs.main.setup_logging", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("scripts.backup_dbs.main.upload_to_s3", upload)
     monkeypatch.setattr(
-        "scripts.backup_dbs.main.send_whatsapp_message",
-        lambda message, whatsapp_settings: messages.append(message),
+        "scripts.backup_dbs.main.notify", lambda message, _settings: messages.append(message)
     )
     return backup_dbs_main.main(), messages
 
@@ -820,7 +824,7 @@ def test_backup_gdrive_main_exit_codes(monkeypatch) -> None:
     monkeypatch.setattr(
         "scripts.backup_gdrive.main.setup_logging", lambda *_args, **_kwargs: None
     )
-    monkeypatch.setattr("scripts.backup_gdrive.main.send_whatsapp_message", lambda **_: True)
+    monkeypatch.setattr("scripts.backup_gdrive.main.notify", lambda *_: None)
 
     monkeypatch.setattr(
         "scripts.backup_gdrive.main.subprocess.run",

@@ -99,7 +99,8 @@ url = "https://saarthi.adhirajpandey.tech/mcp"
 ### `send_whatsapp_message`
 
 Short description:
-Sends a WhatsApp message through the shared wacli Unix-socket sender.
+Sends a WhatsApp message through the shared wacli Unix-socket sender, or emails
+it if WhatsApp fails.
 
 Expected input:
 
@@ -120,6 +121,15 @@ Success:
 }
 ```
 
+Success by email:
+
+```json
+{
+  "success": true,
+  "message": "WhatsApp did not confirm the message, so it was sent by email"
+}
+```
+
 Failure:
 
 ```json
@@ -137,10 +147,13 @@ Remarks:
   recipient argument and is independent of `GEOFENCE_WHATSAPP_ENABLED`.
 - Success confirms acceptance by WhatsApp. It does not confirm delivery or
   reading. A local history storage warning still counts as success.
-- Failure includes ambiguous timeouts. The sender does not retry. Check the
-  recipient's chat before manually repeating an unconfirmed send.
+- If WhatsApp refuses or doesn't confirm the message and `EMAIL_ENABLED` is
+  true, it goes by email to `NOTIFICATION_EMAIL_RECIPIENT`. After an ambiguous
+  timeout it can arrive on both.
+- Failure means neither channel accepted it. The sender does not retry. Check
+  the recipient's chat before manually repeating an unconfirmed send.
 - The MCP server defines the tool boundary; actual sending is performed by
-  `shared.notifications.whatsapp`.
+  `shared.notifications.notify`.
 
 ### `search_transactions`
 
@@ -1262,6 +1275,8 @@ Configuration (`app/config/config.py`):
 - `WHATSAPP_SOCKET_PATH`
 - `WHATSAPP_TARGET_PERSONAL`
 - `WHATSAPP_TIMEOUT_SECONDS`
+- `EMAIL_ENABLED`
+- `NOTIFICATION_EMAIL_RECIPIENT`
 
 Remarks:
 
@@ -1283,6 +1298,8 @@ Remarks:
   greater than five and defaults to 60. Invalid enabled configuration fails
   during startup. Targets use WhatsApp JIDs without the legacy `whatsapp:`
   prefix.
+- When `EMAIL_ENABLED` is also true, `NOTIFICATION_EMAIL_RECIPIENT` and the
+  `SMTP_*` values are required for the email fallback.
 - `CLOUDFLARE_API_TOKEN` is required for the Cloudflare MCP tools.
 - `GOOGLE_TASKS_CLIENT_ID` and `GOOGLE_TASKS_CLIENT_SECRET` must reference a
   Google OAuth Desktop app client with the Google Tasks API enabled.

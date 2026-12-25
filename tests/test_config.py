@@ -33,7 +33,7 @@ def test_personal_whatsapp_does_not_require_family_target(runtime_config):
         "WHATSAPP_TARGET_PERSONAL": _PERSONAL_TARGET,
     })
     assert get_api_settings().geofence_whatsapp_enabled is False
-    assert get_mcp_settings().whatsapp_settings_for_mcp().target == _PERSONAL_TARGET
+    assert get_mcp_settings().notification_settings().whatsapp.target == _PERSONAL_TARGET
 
 
 def test_recording_alerts_use_only_repo_whatsapp_config(runtime_config, monkeypatch):
@@ -459,7 +459,34 @@ def test_script_notification_settings_expose_whatsapp_config(runtime_config) -> 
         "whatsapp_target_family",
         "whatsapp_target_personal",
         "whatsapp_timeout_seconds",
+        "notification_email_recipient",
+        "smtp_email",
+        "smtp_app_password",
+        "smtp_host",
+        "smtp_port",
     }
+
+
+@pytest.mark.parametrize("get_settings", [get_backup_gdrive_settings, get_mcp_settings])
+def test_email_fallback_needs_recipient_and_smtp(monkeypatch, runtime_config, get_settings) -> None:
+    enabled = {"WHATSAPP_ENABLED": True, "WHATSAPP_TARGET_PERSONAL": _PERSONAL_TARGET}
+    runtime_config(enabled)
+    settings = get_settings().notification_settings()
+    assert settings.email_recipient == "owner@example.com"
+    assert settings.smtp.host == "smtp.example.com"
+
+    runtime_config(enabled | {"NOTIFICATION_EMAIL_RECIPIENT": None})
+    with pytest.raises(ValueError, match="NOTIFICATION_EMAIL_RECIPIENT"):
+        get_settings()
+
+    runtime_config(enabled)
+    monkeypatch.delenv("SMTP_HOST")
+    with pytest.raises(ValueError, match="SMTP_HOST"):
+        get_settings()
+
+    # Turning email off leaves WhatsApp on its own.
+    runtime_config(enabled | {"EMAIL_ENABLED": False, "NOTIFICATION_EMAIL_RECIPIENT": None})
+    assert get_settings().notification_settings().smtp is None
 
 
 def test_restore_db_test_settings_require_restore_only_config_keys(runtime_config, monkeypatch) -> None:

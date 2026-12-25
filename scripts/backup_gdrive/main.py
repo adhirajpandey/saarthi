@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 from shared.logging import setup_logging
-from shared.notifications.whatsapp import send_whatsapp_message
+from shared.notifications.notify import notify
 from shared.settings import BackupGdriveSettings, get_backup_gdrive_settings
 
 logger = logging.getLogger(__name__)
@@ -28,12 +28,12 @@ def _dispatch_notifications(
         logger.info("WhatsApp notifications are disabled; skipping backup notification")
         return
     try:
-        send_whatsapp_message(
-            message=_build_whatsapp_summary(title, output_lines, success),
-            whatsapp_settings=settings.whatsapp_settings_for_scripts(),
+        notify(
+            _build_whatsapp_summary(title, output_lines, success),
+            settings.notification_settings(),
         )
     except Exception as exc:
-        logger.error("Failed to dispatch WhatsApp backup notification: %s", exc)
+        logger.error("Failed to dispatch backup notification: %s", exc)
 
 
 def main() -> int:
