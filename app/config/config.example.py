@@ -48,10 +48,12 @@ BACKUP_DB_CONFIG = {
     "VIDWIZ_DUMP_FILENAME": "vidwiz_backup",
     "TRACKCROW_DUMP_FILENAME": "trackcrow_backup",
     "SMASHDIARY_DUMP_FILENAME": "smashdiary_backup",
+    # Keeps the newest good dump of each database. The job sets it to mode 0700.
+    "DB_DUMP_DIR": "data/db-dumps",
 }
 
 RESTORE_DB_TEST_CONFIG = {
-    "RESTORE_PG_IMAGE": "postgres:17",
+    "RESTORE_PG_IMAGE": "pgvector/pgvector:pg17",
     "RESTORE_TIMEOUT_SECONDS": 60,
     "RESTORE_TEMP_DIR": "data/restore-db-tests",
     "VIDWIZ_RESTORE_TEST_QUERY": "SELECT * FROM videos WHERE video_id = 'RU7M2RwW42U'",

@@ -7,6 +7,9 @@ import re
 import subprocess
 from pathlib import Path
 import runpy
+import stat
+
+import pytest
 
 from scripts.cloudflare_dns import main as cloudflare_dns_main
 from scripts.cloudflare_zones import main as cloudflare_zones_main
@@ -14,7 +17,12 @@ from scripts.google_tasks_auth import main as google_tasks_auth_main
 from scripts.backup_dbs import main as backup_dbs_main
 from scripts.backup_gdrive import main as backup_gdrive_main
 from scripts.restore_dbs_test import main as restore_dbs_test_main
-from scripts.backup_dbs.main import _dispatch_notifications, build_db_map, run_pg_dump
+from scripts.backup_dbs.main import (
+    _dispatch_notifications,
+    build_db_map,
+    run_pg_dump,
+    split_db_password,
+)
 from scripts.backup_gdrive.main import (
     _build_whatsapp_summary,
     _dispatch_notifications as dispatch_gdrive_notifications,
@@ -65,6 +73,10 @@ def _runtime_kwargs(**overrides):
 
 def _backup_db_settings(**overrides) -> BackupDbSettings:
     defaults = {
+        "vidwiz_db_url": "postgres://vidwiz",
+        "trackcrow_db_url": "postgres://trackcrow",
+        "smashdiary_db_url": "postgres://smashdiary",
+        "db_dump_dir": "data/db-dumps",
         "whatsapp_enabled": True,
         "whatsapp_socket_path": _WACLI_SOCKET,
         "whatsapp_target_personal": _PERSONAL_TARGET,
@@ -81,9 +93,6 @@ def _backup_db_settings(**overrides) -> BackupDbSettings:
         **_runtime_kwargs(**defaults),
         aws_access_key="ak",
         aws_secret_access_key="sk",
-        vidwiz_db_url="postgres://vidwiz",
-        trackcrow_db_url="postgres://trackcrow",
-        smashdiary_db_url="postgres://smashdiary",
     )
 
 
@@ -156,21 +165,85 @@ def test_build_db_map_uses_settings_values() -> None:
     assert db_map["vidwiz"]["extensions"] == ("pg_trgm", "vector")
     assert db_map["trackcrow"]["extensions"] == ()
     assert db_map["smashdiary"]["extensions"] == ()
+    assert db_map["vidwiz"]["schemas"] == ("public",)
+    assert db_map["trackcrow"]["schemas"] == ("public",)
+    assert db_map["smashdiary"]["schemas"] == ("public", "drizzle")
 
 
-def test_run_pg_dump_includes_named_extensions(monkeypatch, tmp_path: Path) -> None:
-    commands: list[list[str]] = []
-    monkeypatch.setattr(
-        "scripts.backup_dbs.main.subprocess.run",
-        lambda command, *, check: commands.append(command),
+NEW_DUMP = "new\n-- PostgreSQL database dump complete\n"
+
+
+def _fake_pg_dump(monkeypatch, *, returncode: int = 0, stderr: str = "", body: str = NEW_DUMP):
+    """Replace pg_dump, and return the recorded (command, options) calls."""
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(command: list[str], **options) -> subprocess.CompletedProcess:
+        calls.append((command, options))
+        out_file = next(arg for arg in command if arg.startswith("--file="))
+        Path(out_file.removeprefix("--file=")).write_text(body, encoding="utf-8")
+        return subprocess.CompletedProcess(command, returncode, stderr=stderr)
+
+    monkeypatch.setattr("scripts.backup_dbs.main.subprocess.run", fake_run)
+    return calls
+
+
+def test_run_pg_dump_includes_named_schemas_and_extensions(monkeypatch, tmp_path: Path) -> None:
+    calls = _fake_pg_dump(monkeypatch)
+
+    run_pg_dump(
+        tmp_path / "backup.sql", "postgresql://db/app", ("pg_trgm",), ("public", "drizzle")
     )
-
-    run_pg_dump(tmp_path / "backup.sql", "postgresql://db/app", ("pg_trgm",))
     run_pg_dump(tmp_path / "plain.sql", "postgresql://db/app")
 
-    assert "--schema=public" in commands[0]
-    assert "--extension=pg_trgm" in commands[0]
-    assert not any(arg.startswith("--extension") for arg in commands[1])
+    assert "--schema=public" in calls[0][0]
+    assert "--schema=drizzle" in calls[0][0]
+    assert "--extension=pg_trgm" in calls[0][0]
+    assert [arg for arg in calls[1][0] if arg.startswith("--schema")] == ["--schema=public"]
+    assert not any(arg.startswith("--extension") for arg in calls[1][0])
+
+
+@pytest.mark.parametrize(
+    ("url", "safe_url", "password"),
+    [
+        (
+            "postgresql://user:p%40ss%2Fw%25rd@db.example:5432/app?sslmode=require",
+            "postgresql://user@db.example:5432/app?sslmode=require",
+            "p@ss/w%rd",
+        ),
+        ("postgres://user:a?b#c:d$e'f@db/app", "postgres://user@db/app", "a?b#c:d$e'f"),
+        ("postgresql://us%40er:p+w@[::1]/app", "postgresql://us%40er@[::1]/app", "p+w"),
+        (
+            "postgresql://db/app?user=u&password=p%26w&sslmode=verify-full",
+            "postgresql://db/app?user=u&sslmode=verify-full",
+            "p&w",
+        ),
+        ("postgresql://user:old@db/app?p%61ssword=new", "postgresql://user@db/app", "new"),
+        ("postgresql://user@db/app? password=new", "postgresql://user@db/app", "new"),
+        ("postgresql://user@db/app?password =new", "postgresql://user@db/app", "new"),
+        ("postgresql://user@db/app", "postgresql://user@db/app", None),
+        ("postgresql:///app?host=/run/pg", "postgresql:///app?host=/run/pg", None),
+    ],
+)
+def test_split_db_password(url: str, safe_url: str, password: str | None) -> None:
+    assert split_db_password(url) == (safe_url, password)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://user:top@secret@db/app",
+        "postgresql://user:top/secret@db/app",
+        "postgresql://user:1@db/app?sslpassword=secret",
+        "host=db user=user password=secret",
+        "mysql://user:secret@db/app",
+    ],
+)
+def test_split_db_password_rejects_unsafe_urls_without_quoting_them(url: str) -> None:
+    with pytest.raises(ValueError) as error:
+        split_db_password(url)
+
+    assert "secret" not in str(error.value)
+    assert "top" not in str(error.value)
 
 
 def test_cloudflare_zones_main_prints_json(monkeypatch, runtime_config) -> None:
@@ -538,8 +611,8 @@ def test_restore_whatsapp_summary_is_concise() -> None:
     assert len(summary.splitlines()) <= 4
 
 
-def test_backup_dbs_main_exit_code_and_notification_title(monkeypatch) -> None:
-    settings = _backup_db_settings()
+def test_backup_dbs_main_exit_code_and_notification_title(monkeypatch, tmp_path: Path) -> None:
+    settings = _backup_db_settings(db_dump_dir=str(tmp_path))
     observed: dict[str, object] = {}
 
     monkeypatch.setattr("scripts.backup_dbs.main.get_backup_db_settings", lambda: settings)
@@ -554,6 +627,7 @@ def test_backup_dbs_main_exit_code_and_notification_title(monkeypatch) -> None:
                 "filename": "vidwiz-custom",
                 "s3_bucket": "my-bucket",
                 "s3_prefix": "db/vidwiz",
+                "schemas": ("public",),
                 "extensions": (),
             }
         },
@@ -587,30 +661,142 @@ def test_backup_dbs_main_exit_code_and_notification_title(monkeypatch) -> None:
     assert observed["title"] == "DB Backup Success"
 
 
-def test_run_pg_dump_redacts_database_url_from_subprocess_failure(
-    monkeypatch, tmp_path: Path
+def test_run_pg_dump_passes_password_only_through_environment(
+    monkeypatch, tmp_path: Path, caplog
 ) -> None:
-    database_url = "postgresql://user:top-secret@database.example/app"
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "other")
+    calls = _fake_pg_dump(
+        monkeypatch, returncode=2, stderr='pg_dump: error: rejected "top secret" for user'
+    )
 
-    def fail(command: list[str], *, check: bool) -> None:
-        raise subprocess.CalledProcessError(returncode=2, cmd=command)
+    with caplog.at_level("DEBUG"), pytest.raises(RuntimeError) as error:
+        run_pg_dump(tmp_path / "backup.sql", "postgresql://user:top%20secret@db.example/app")
 
-    monkeypatch.setattr("scripts.backup_dbs.main.subprocess.run", fail)
-
-    try:
-        run_pg_dump(tmp_path / "backup.sql", database_url)
-    except Exception as exc:
-        message = str(exc)
-    else:
-        raise AssertionError("run_pg_dump should fail when pg_dump exits non-zero")
-
-    assert message == "pg_dump failed with exit code 2"
-    assert database_url not in message
-    assert "top-secret" not in message
+    command, options = calls[0]
+    assert str(error.value) == "pg_dump failed with exit code 2"
+    assert options["env"]["PGPASSWORD"] == "top secret"
+    assert "AWS_SECRET_ACCESS_KEY" not in options["env"]
+    assert "--dbname=postgresql://user@db.example/app" in command
+    assert not any("secret" in arg for arg in command)
+    assert 'rejected "[redacted]" for user' in caplog.text
+    assert "secret" not in caplog.text
 
 
-def test_backup_dbs_main_uses_console_only_logging(monkeypatch) -> None:
-    settings = _backup_db_settings()
+def _run_backup_main(monkeypatch, settings: BackupDbSettings, upload=lambda **_: None):
+    """Run the job with a fake upload and WhatsApp, and return (exit code, messages)."""
+    messages: list[str] = []
+    monkeypatch.setattr("scripts.backup_dbs.main.get_backup_db_settings", lambda: settings)
+    monkeypatch.setattr("scripts.backup_dbs.main.setup_logging", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("scripts.backup_dbs.main.upload_to_s3", upload)
+    monkeypatch.setattr(
+        "scripts.backup_dbs.main.send_whatsapp_message",
+        lambda message, whatsapp_settings: messages.append(message),
+    )
+    return backup_dbs_main.main(), messages
+
+
+def test_backup_dbs_main_keeps_newest_dumps_owner_only(monkeypatch, tmp_path: Path) -> None:
+    dump_dir = tmp_path / "db-dumps"
+    dump_dir.mkdir(mode=0o755)
+    old_dump = dump_dir / "vidwiz-custom.sql"
+    old_dump.write_text("old", encoding="utf-8")
+    old_dump.chmod(0o644)
+    _fake_pg_dump(monkeypatch)
+    uploads: list[tuple[str, str]] = []
+
+    exit_code, _ = _run_backup_main(
+        monkeypatch,
+        _backup_db_settings(db_dump_dir=str(dump_dir)),
+        lambda **kwargs: uploads.append(
+            (kwargs["local_file"].name, kwargs["local_file"].read_text(encoding="utf-8"))
+        ),
+    )
+
+    names = ["smashdiary-custom.sql", "trackcrow-custom.sql", "vidwiz-custom.sql"]
+    assert exit_code == 0
+    assert sorted(uploads) == [(name, NEW_DUMP) for name in names]
+    assert sorted(path.name for path in dump_dir.iterdir()) == names
+    assert stat.S_IMODE(dump_dir.stat().st_mode) == 0o700
+    for name in names:
+        assert (dump_dir / name).read_text(encoding="utf-8") == NEW_DUMP
+        assert stat.S_IMODE((dump_dir / name).stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("dump", [{"returncode": 1, "body": "partial"}, {"body": ""}, {"body": "cut short"}])
+def test_backup_dbs_main_keeps_last_good_dump_when_dump_fails(
+    monkeypatch, tmp_path: Path, dump: dict
+) -> None:
+    old_dump = tmp_path / "vidwiz-custom.sql"
+    old_dump.write_text("old", encoding="utf-8")
+    _fake_pg_dump(monkeypatch, **dump)
+    uploads: list[dict] = []
+
+    exit_code, messages = _run_backup_main(
+        monkeypatch,
+        _backup_db_settings(db_dump_dir=str(tmp_path)),
+        lambda **kwargs: uploads.append(kwargs),
+    )
+
+    assert exit_code == 1
+    assert uploads == []
+    assert old_dump.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.iterdir()) == [old_dump]
+    assert "Backup failed for vidwiz" in messages[0]
+
+
+def test_backup_dbs_main_keeps_new_dump_when_upload_fails(monkeypatch, tmp_path: Path) -> None:
+    old_dump = tmp_path / "vidwiz-custom.sql"
+    old_dump.write_text("old", encoding="utf-8")
+    _fake_pg_dump(monkeypatch)
+
+    def fail_upload(**_kwargs) -> None:
+        raise RuntimeError("bucket unavailable")
+
+    exit_code, messages = _run_backup_main(
+        monkeypatch, _backup_db_settings(db_dump_dir=str(tmp_path)), fail_upload
+    )
+
+    assert exit_code == 1
+    assert old_dump.read_text(encoding="utf-8") == NEW_DUMP
+    assert len(list(tmp_path.iterdir())) == 3
+    assert (
+        "Backup failed for vidwiz: upload failed, new dump kept on disk: bucket unavailable"
+        in messages[0]
+    )
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_backup_dbs_main_never_exposes_passwords(
+    monkeypatch, tmp_path: Path, caplog, capfd, returncode: int
+) -> None:
+    calls = _fake_pg_dump(
+        monkeypatch, returncode=returncode, stderr="pg_dump: warning: fake/pass was refused"
+    )
+    settings = _backup_db_settings(
+        db_dump_dir=str(tmp_path),
+        vidwiz_db_url="postgresql://user:fake%2Fpass@db/app?sslmode=require",
+        trackcrow_db_url="postgresql://db/app?user=user&password=fake%2Fpass",
+        # Not percent-encoded, so rejected before pg_dump starts.
+        smashdiary_db_url="postgresql://user:fake/pass@db/app",
+    )
+
+    with caplog.at_level("DEBUG"):
+        exit_code, messages = _run_backup_main(monkeypatch, settings)
+
+    assert exit_code == 1
+    assert len(calls) == 2
+    assert all(options["env"]["PGPASSWORD"] == "fake/pass" for _, options in calls)
+    captured = capfd.readouterr()
+    exposed = "\n".join(
+        [caplog.text, captured.out, captured.err, *messages, *(a for c, _ in calls for a in c)]
+    )
+    assert "Backup failed for smashdiary" in exposed
+    for text in ("fake/pass", "fake%2Fpass", "fake"):
+        assert text not in exposed
+
+
+def test_backup_dbs_main_uses_console_only_logging(monkeypatch, tmp_path: Path) -> None:
+    settings = _backup_db_settings(db_dump_dir=str(tmp_path))
     logging_calls: list[tuple[object, bool]] = []
 
     monkeypatch.setattr("scripts.backup_dbs.main.get_backup_db_settings", lambda: settings)
@@ -730,7 +916,13 @@ def test_restore_dbs_test_main_exit_code_and_notification_title(monkeypatch) -> 
             return object()
 
     monkeypatch.setattr("scripts.restore_dbs_test.main.boto3.Session", lambda **_: FakeSession())
-    monkeypatch.setattr("scripts.restore_dbs_test.main.latest_key", lambda *_: "db/vidwiz/vidwiz-custom-1710000020.sql")
+    prefixes: list[str] = []
+
+    def fake_latest_key(_client, _bucket: str, prefix: str) -> str:
+        prefixes.append(prefix)
+        return "db/vidwiz/vidwiz-custom-1710000020.sql"
+
+    monkeypatch.setattr("scripts.restore_dbs_test.main.latest_key", fake_latest_key)
     monkeypatch.setattr(
         "scripts.restore_dbs_test.main.download_backup",
         lambda *_args: downloads.append(_args[3]),
@@ -753,6 +945,8 @@ def test_restore_dbs_test_main_exit_code_and_notification_title(monkeypatch) -> 
     assert observed["success"] is False
     assert observed["title"] == "DB Restore Verification Failed"
     assert downloads == [run_dir / "vidwiz" / "vidwiz-custom-1710000020.sql"]
+    # Must not match a sibling folder with a longer name.
+    assert prefixes == ["db/vidwiz/vidwiz-custom-"]
 
     observed.clear()
     downloads.clear()
