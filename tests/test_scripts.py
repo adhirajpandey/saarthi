@@ -18,6 +18,7 @@ from scripts.backup_dbs import main as backup_dbs_main
 from scripts.backup_gdrive import main as backup_gdrive_main
 from scripts.restore_dbs_test import main as restore_dbs_test_main
 from scripts.backup_dbs.main import (
+    FAILED_RUN_MARKER,
     _dispatch_notifications,
     build_db_map,
     run_pg_dump,
@@ -41,6 +42,8 @@ from scripts.restore_dbs_test.main import (
     wait_ready,
 )
 from shared.logging.setup import setup_logging
+from shared.notifications.notify import Delivery
+from shared.notifications.whatsapp import SendStatus
 from shared.settings import (
     BackupDbSettings,
     BackupGdriveSettings,
@@ -494,18 +497,24 @@ def test_dispatch_notifications_sends_whatsapp_summary(monkeypatch) -> None:
         smashdiary_dump_filename=_BASE_CONFIG["SMASHDIARY_DUMP_FILENAME"],
     )
 
-    calls = {"wa": 0}
+    messages: list[str] = []
 
-    monkeypatch.setattr("scripts.backup_dbs.main.notify", lambda *_: calls.__setitem__("wa", calls["wa"] + 1))
+    def _notify(message, _settings):
+        messages.append(message)
+        return Delivery(SendStatus.ACCEPTED, "whatsapp")
 
-    _dispatch_notifications(
+    monkeypatch.setattr("scripts.backup_dbs.main.notify", _notify)
+
+    assert _dispatch_notifications(
         settings=settings,
-        title="DB Backup Success",
-        output_lines=["Backup complete for vidwiz"],
-        success=True,
+        title="DB Backup Failed",
+        output_lines=["Backup complete for vidwiz", "Backup failed for trackcrow: boom"],
+        success=False,
     )
 
-    assert calls["wa"] == 1
+    assert messages == [
+        "DB Backup Failed (FAILED)\nBackup complete for vidwiz\nBackup failed for trackcrow: boom"
+    ]
 
 
 def test_restore_dispatch_notifications_sends_whatsapp_summary(monkeypatch) -> None:
@@ -663,7 +672,7 @@ def test_backup_dbs_main_exit_code_and_notification_title(monkeypatch, tmp_path:
 
     assert exit_code == 0
     assert observed["success"] is True
-    assert observed["title"] == "DB Backup Success"
+    assert observed["title"] == "DB Backup Recovered"
 
 
 def test_run_pg_dump_passes_password_only_through_environment(
@@ -687,16 +696,55 @@ def test_run_pg_dump_passes_password_only_through_environment(
     assert "secret" not in caplog.text
 
 
-def _run_backup_main(monkeypatch, settings: BackupDbSettings, upload=lambda **_: None):
+def _run_backup_main(
+    monkeypatch,
+    settings: BackupDbSettings,
+    upload=lambda **_: None,
+    delivery=Delivery(SendStatus.ACCEPTED, "whatsapp"),
+):
     """Run the job with a fake upload and notifier, and return (exit code, messages)."""
     messages: list[str] = []
     monkeypatch.setattr("scripts.backup_dbs.main.get_backup_db_settings", lambda: settings)
     monkeypatch.setattr("scripts.backup_dbs.main.setup_logging", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("scripts.backup_dbs.main.upload_to_s3", upload)
-    monkeypatch.setattr(
-        "scripts.backup_dbs.main.notify", lambda message, _settings: messages.append(message)
-    )
+
+    def _notify(message, _settings):
+        messages.append(message)
+        return delivery
+
+    monkeypatch.setattr("scripts.backup_dbs.main.notify", _notify)
     return backup_dbs_main.main(), messages
+
+
+def test_backup_dbs_main_is_quiet_until_a_failure_and_reports_recovery_once(
+    monkeypatch, tmp_path: Path
+) -> None:
+    settings = _backup_db_settings(db_dump_dir=str(tmp_path))
+    marker = tmp_path / FAILED_RUN_MARKER
+
+    _fake_pg_dump(monkeypatch)
+    assert _run_backup_main(monkeypatch, settings) == (0, [])
+
+    _fake_pg_dump(monkeypatch, returncode=1)
+    for _ in range(2):
+        exit_code, messages = _run_backup_main(monkeypatch, settings)
+        assert exit_code == 1
+        assert messages[0].startswith("DB Backup Failed (FAILED)")
+        assert marker.exists()
+
+    # Nobody got the recovery message, so the next good run sends it again.
+    _fake_pg_dump(monkeypatch)
+    undelivered = Delivery(SendStatus.FAILED)
+    exit_code, messages = _run_backup_main(monkeypatch, settings, delivery=undelivered)
+    assert exit_code == 0
+    assert messages[0].startswith("DB Backup Recovered (SUCCESS)")
+    assert marker.exists()
+
+    exit_code, messages = _run_backup_main(monkeypatch, settings)
+    assert exit_code == 0
+    assert len(messages) == 1
+    assert not marker.exists()
+    assert _run_backup_main(monkeypatch, settings) == (0, [])
 
 
 def test_backup_dbs_main_keeps_newest_dumps_owner_only(monkeypatch, tmp_path: Path) -> None:
@@ -744,7 +792,7 @@ def test_backup_dbs_main_keeps_last_good_dump_when_dump_fails(
     assert exit_code == 1
     assert uploads == []
     assert old_dump.read_text(encoding="utf-8") == "old"
-    assert list(tmp_path.iterdir()) == [old_dump]
+    assert set(tmp_path.iterdir()) == {old_dump, tmp_path / FAILED_RUN_MARKER}
     assert "Backup failed for vidwiz" in messages[0]
 
 
@@ -762,7 +810,7 @@ def test_backup_dbs_main_keeps_new_dump_when_upload_fails(monkeypatch, tmp_path:
 
     assert exit_code == 1
     assert old_dump.read_text(encoding="utf-8") == NEW_DUMP
-    assert len(list(tmp_path.iterdir())) == 3
+    assert len(list(tmp_path.glob("*.sql"))) == 3
     assert (
         "Backup failed for vidwiz: upload failed, new dump kept on disk: bucket unavailable"
         in messages[0]
@@ -863,8 +911,10 @@ def test_backup_gdrive_main_uses_console_only_logging(monkeypatch) -> None:
     assert logging_calls == [(settings.logging_settings(), False)]
 
 
-def test_backup_dbs_main_top_level_failure_dispatches_notification(monkeypatch) -> None:
-    settings = _backup_db_settings()
+def test_backup_dbs_main_top_level_failure_dispatches_notification(
+    monkeypatch, tmp_path: Path
+) -> None:
+    settings = _backup_db_settings(db_dump_dir=str(tmp_path))
     observed: dict[str, object] = {}
     logging_calls: list[tuple[object, bool]] = []
 
@@ -890,6 +940,7 @@ def test_backup_dbs_main_top_level_failure_dispatches_notification(monkeypatch) 
     assert observed["success"] is False
     assert observed["title"] == "DB Backup Failed"
     assert logging_calls == [(settings.logging_settings(), False), (None, False)]
+    assert (tmp_path / FAILED_RUN_MARKER).exists()
 
 
 def test_restore_dbs_test_main_exit_code_and_notification_title(monkeypatch) -> None:

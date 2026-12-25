@@ -191,9 +191,9 @@ Flow:
 1. Load typed backup settings.
 2. Build database target map.
 3. Run `pg_dump` per target.
-4. Sanity-check and upload to S3.
-5. Cleanup local dumps.
-6. Send status notifications.
+4. Sanity-check, keep as the newest local dump, and upload to S3.
+5. Cleanup temporary files.
+6. Notify after a failure, and once when the next run succeeds.
 
 ### `backup-gdrive`
 

@@ -33,7 +33,8 @@ Remarks:
 ### Shared Notification Pattern
 
 Backup and restore-verification scripts optionally send status notifications
-through WhatsApp. When `WHATSAPP_ENABLED` is `True`, their settings require the
+through WhatsApp. `backup-dbs` sends one only when a run fails, and once when
+the next run succeeds. When `WHATSAPP_ENABLED` is `True`, their settings require the
 `WHATSAPP_SOCKET_PATH`, `WHATSAPP_TARGET_PERSONAL`, and a
 `WHATSAPP_TIMEOUT_SECONDS` value greater than five. The default timeout is
 60 seconds. When disabled, the jobs continue without sending a summary.
@@ -110,14 +111,15 @@ lists every new recording with its start time, length, source and summary title,
 up to ten. The first run notes existing recordings without announcing them.
 Each recording is announced once, tracked by content, so renaming a file stays
 quiet. If neither channel sent the message, the next run announces it again. An
-unconfirmed one isn't repeated. If its summary failed, the message says so and no second message follows.
+unconfirmed one isn't repeated. If its summary failed, the message says so and
+no second message follows.
 Pass `--summaries-waiting` when another summary pass is due straight away, so
 recordings without a summary wait for it.
 
 ### `backup-dbs`
 
 Short description:
-Backs up configured PostgreSQL databases to S3 and sends status notifications.
+Backs up configured PostgreSQL databases to S3 and reports failures.
 
 ASCII flow:
 
@@ -126,10 +128,11 @@ Load BackupDbSettings
   -> build db map
   -> for each DB:
        pg_dump
-       sanity check (file exists + non-empty)
+       sanity check (non-empty + complete)
+       replace the newest dump in DB_DUMP_DIR
        upload to S3
-  -> teardown local dump files
-  -> dispatch WhatsApp summary
+  -> teardown temporary files
+  -> after a failure, or the first success after one: send a summary
   -> exit 0 or 1
 ```
 
@@ -144,6 +147,7 @@ Configuration (`app/config/config.py`):
 - `VIDWIZ_DUMP_FILENAME`
 - `TRACKCROW_DUMP_FILENAME`
 - `SMASHDIARY_DUMP_FILENAME`
+- `DB_DUMP_DIR`
 - notification toggles and shared runtime values
 
 Secrets / connections (`.env`):
@@ -165,11 +169,16 @@ Expected output:
 - Exit code `1` when any DB backup step fails or setup fails.
 - Log output emitted to stdout/stderr; the Docker cron deployment captures it
   in `logs/cron-backup-dbs.log` on the host.
-- Local dump files are cleaned up in teardown.
+- The newest good dump of each database stays in `DB_DUMP_DIR`. Temporary files
+  are cleaned up in teardown.
 
 Remarks:
 
 - If one DB fails, script continues processing remaining targets, then returns failure overall.
+- A routine success sends nothing. A failed run leaves `.last-run-failed` in
+  `DB_DUMP_DIR`. The next good run sends one recovery message and removes the
+  marker once WhatsApp or email accepts it.
+- This job can't report that it never ran. Watch its schedule from outside.
 - Dumps cover the `public` schema plus any extensions a target lists. VidWiz lists
   `pg_trgm`, whose trigram indexes would otherwise make its dump fail to restore.
 - `pg_dump` failures report only the process exit code. Database connection
