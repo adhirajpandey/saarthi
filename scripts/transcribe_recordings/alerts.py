@@ -1,4 +1,4 @@
-"""Send private WhatsApp messages about recordings: problems, then new ones that are ready."""
+"""Send private messages about recordings: problems, then new ones that are ready."""
 from __future__ import annotations
 
 import argparse
@@ -33,13 +33,23 @@ def read_only(path: Path):
 
 def open_state(folder: Path, dry_run: bool = False):
     path = folder / STATE_DB
-    if dry_run and path.exists():
-        return read_only(path)
     db = sqlite3.connect(":memory:" if dry_run else path)
-    db.executescript("""
-        create table if not exists attempted(kind text, scope text, primary key(kind, scope));
-        create table if not exists stages(stage text primary key, failures integer not null);
-    """)
+    if dry_run and path.exists():
+        with closing(read_only(path)) as saved:
+            saved.backup(db)
+    with db:
+        db.execute("begin immediate")
+        tables = {name for name, in db.execute("select name from sqlite_master where type='table'")}
+        if "stages" not in tables:
+            db.execute("create table stages(stage text primary key, failures integer not null)")
+        if "alerts" not in tables:
+            db.execute("""
+                create table alerts(kind text, scope text, status text not null, channel text,
+                    primary key(kind, scope))
+            """)
+            if "attempted" in tables:
+                # The old table noted each attempt, but not whether it arrived.
+                db.execute("insert into alerts select kind,scope,'unknown',null from attempted")
     return db
 
 
@@ -47,6 +57,14 @@ def record_stage(db, stage: str, failures: int):
     db.execute(
         "insert into stages values(?, ?) on conflict(stage) do update set failures=excluded.failures",
         (stage, failures),
+    )
+
+
+def record_alerts(db, issues, status: str, channel: str | None = None):
+    db.executemany(
+        """insert into alerts values(?, ?, ?, ?) on conflict(kind, scope)
+        do update set status=excluded.status, channel=excluded.channel""",
+        [(kind, scope, status, channel) for kind, scope in sorted(issues)],
     )
 
 
@@ -81,6 +99,7 @@ def pending_issues(
     db, issues, exit_codes: Mapping[str, int | None],
     sync_checks: Mapping[str, int | None], dry_run: bool,
 ):
+    """Map each issue that no channel has accepted to its last status, or None if it's new."""
     stages = dict(db.execute("select stage,failures from stages"))
     if exit_codes.get("summary") == 0:
         stages["summary-account"] = 0
@@ -108,13 +127,15 @@ def pending_issues(
             record_stage(db, kind, status)
         if status:
             issues.add((kind, "sync"))
-    attempted = set(db.execute("select kind,scope from attempted"))
+    statuses = {
+        (kind, scope): status for kind, scope, status in db.execute("select kind,scope,status from alerts")
+    }
     if not dry_run:
         db.executemany(
-            "delete from attempted where kind=? and scope=?",
-            [(kind, scope) for kind, scope in attempted - issues if kind != "budget"],
+            "delete from alerts where kind=? and scope=?",
+            [(kind, scope) for kind, scope in statuses.keys() - issues if kind != "budget"],
         )
-    return issues - attempted
+    return {issue: statuses.get(issue) for issue in issues if statuses.get(issue) != "accepted"}
 
 
 def message_for(issues):
@@ -127,9 +148,9 @@ def message_for(issues):
 
 
 def run(folder, settings, exit_codes, sync_checks, dry_run=False):
-    from shared.notifications.whatsapp import send_whatsapp_message, whatsapp_available
+    from shared.notifications.notify import notify
 
-    # Serialize senders, without holding a SQLite write transaction over the socket.
+    # Serialize senders, without holding a SQLite write transaction over a send.
     lock_context = nullcontext() if dry_run else (folder / "alerts.lock").open("a")
     with lock_context as lock:
         if lock is not None:
@@ -143,17 +164,26 @@ def run(folder, settings, exit_codes, sync_checks, dry_run=False):
                 return 0
             if not pending:
                 return 0
-            if not whatsapp_available(settings.socket_path):
-                print("Recording alerts are waiting for the WhatsApp socket.")
-                return 1
-            # Once a request begins, lack of an acknowledgment can still mean acceptance.
-            with db:
-                db.executemany("insert into attempted values(?, ?)", sorted(pending))
-            return int(not send_whatsapp_message(message_for(pending), settings))
+            # An unknown alert may already be on WhatsApp, so only email repeats it.
+            unknown = {issue for issue, status in pending.items() if status == "unknown"}
+            failed = False
+            for batch, email_only in ((pending.keys() - unknown, False), (unknown, True)):
+                if not batch:
+                    continue
+                # If this job dies during the send, the next run finds it unknown.
+                with db:
+                    record_alerts(db, batch, "unknown")
+                delivery = notify(message_for(batch), settings, email_only=email_only)
+                with db:
+                    record_alerts(db, batch, str(delivery.status), delivery.channel)
+                if not delivery.accepted:
+                    print("Recording alerts were not delivered.")
+                    failed = True
+            return int(failed)
 
 
 def main():
-    from shared.settings import get_recording_alert_whatsapp_settings
+    from shared.settings import get_recording_alert_settings
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--transcription-exit", type=int, help="exit status of the scheduled transcription")
@@ -164,9 +194,9 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="preview new messages without writing state or sending")
     args = parser.parse_args()
     try:
-        settings = get_recording_alert_whatsapp_settings()
+        settings = get_recording_alert_settings()
     except (TypeError, ValueError):
-        parser.exit(1, "Invalid WhatsApp configuration for recording alerts.\n")
+        parser.exit(1, "Invalid notification configuration for recording alerts.\n")
     if settings is None:
         print("Recording WhatsApp alerts are disabled.")
         return 0

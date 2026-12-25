@@ -79,27 +79,38 @@ summary account can alert as soon as the worker observes them. Successful
 jobs, usable alternate keys, and prior failures from before alert tracking
 started stay quiet.
 
-The command reads the existing `WHATSAPP_ENABLED`, `WHATSAPP_TARGET_PERSONAL`,
-`WHATSAPP_SOCKET_PATH`, and `WHATSAPP_TIMEOUT_SECONDS` from
-`app/config/config.py`. It accepts a direct personal contact JID. Mount the
-wacli store directory read-only so the command can connect to the existing
-socket. Problem alerts use fixed text. All messages go to the configured private
-chat.
+The command reads the shared notification settings from `app/config/config.py`,
+and only the `SMTP_*` values from the environment. It accepts a direct personal
+contact JID. Mount the wacli store directory read-only so the command can
+connect to the existing socket. Problem alerts use fixed text. All messages go
+to the configured private chat, or to `NOTIFICATION_EMAIL_RECIPIENT` if
+WhatsApp fails.
 
 `--dry-run` previews a message without changing alert state or opening the
 socket. The command exits `0` for a quiet run, successful delivery, or
 disabled notifications, and `1` for invalid configuration, state errors,
-or failed delivery. If the socket is unreachable, the next run can attempt
-delivery while the issue remains active. After a send is attempted the alert
-is recorded as reported, so a timeout after acceptance cannot cause a
-duplicate message.
+or failed delivery.
+
+`alerts.sqlite3` keeps one status for each active problem, with the channel
+that accepted it. A problem that clears is forgotten, so it can alert again.
+
+| Status | Meaning | Next run, while the problem lasts |
+| --- | --- | --- |
+| `accepted` | WhatsApp or email took the message | Stays quiet |
+| `failed` | Neither took it, and WhatsApp certainly didn't send it | Tries WhatsApp, then email |
+| `unknown` | WhatsApp may have sent it, and email didn't | Tries email only, so WhatsApp can't show it twice |
+
+An alert is saved as `unknown` before each send, in case the job dies during
+it. Alerts attempted by a version without statuses are also `unknown`, so any
+that are still active go out by email once.
 
 Set `TRANSCRIPTS_DIR` to announce recordings that are ready. This happens only
 when `--summary-exit` is passed, after the index has been refreshed. One message
 lists every new recording with its start time, length, source and summary title,
 up to ten. The first run notes existing recordings without announcing them.
 Each recording is announced once, tracked by content, so renaming a file stays
-quiet. If its summary failed, the message says so and no second message follows.
+quiet. If neither channel sent the message, the next run announces it again. An
+unconfirmed one isn't repeated. If its summary failed, the message says so and no second message follows.
 Pass `--summaries-waiting` when another summary pass is due straight away, so
 recordings without a summary wait for it.
 

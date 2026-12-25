@@ -360,9 +360,6 @@ class RuntimeSettings(BaseModel):
     def whatsapp_settings_for_geofence(self) -> WhatsAppSettings:
         return self._build_whatsapp_settings(self.whatsapp_target_family)
 
-    def whatsapp_settings_for_scripts(self) -> WhatsAppSettings:
-        return self._build_whatsapp_settings(self.whatsapp_target_personal)
-
     def notification_settings(self) -> NotificationSettings:
         """Personal messages: WhatsApp first, then email when EMAIL_ENABLED is true."""
         return NotificationSettings(
@@ -570,7 +567,7 @@ def get_restore_db_test_settings() -> RestoreDbTestSettings:
     return RestoreDbTestSettings.model_validate(_build_payload(RESTORE_DB_TEST_RUNTIME_CONFIG_KEYS))
 
 
-def get_recording_alert_whatsapp_settings() -> WhatsAppSettings | None:
+def get_recording_alert_settings() -> NotificationSettings | None:
     """Read only the settings needed for personal recording alerts."""
     values = _load_repo_config_values(COMMON_CONFIG_KEYS - {"WHATSAPP_TARGET_FAMILY"})
     values |= {key: value for key, value in _collect_env_values().items() if key in SMTP_ENV_KEYS}
@@ -579,10 +576,10 @@ def get_recording_alert_whatsapp_settings() -> WhatsAppSettings | None:
     )
     if not settings.whatsapp_enabled:
         return None
-    target = settings.whatsapp_settings_for_scripts()
-    if not re.fullmatch(r"[0-9]+@(?:s\.whatsapp\.net|lid)", target.target):
+    notifications = settings.notification_settings()
+    if not re.fullmatch(r"[0-9]+@(?:s\.whatsapp\.net|lid)", notifications.whatsapp.target):
         raise ValueError("Recording alerts require a personal WhatsApp contact JID")
-    return target
+    return notifications
 
 
 def get_shikari_settings() -> ShikariSettings:
