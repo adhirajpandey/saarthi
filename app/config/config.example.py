@@ -21,6 +21,8 @@ LOGGING_CONFIG = {
 NOTIFICATION_FLAGS = {
     "EMAIL_ENABLED": True,
     "WHATSAPP_ENABLED": False,
+    # Gets a personal message when WhatsApp fails. Required when both flags are True.
+    "NOTIFICATION_EMAIL_RECIPIENT": None,
 }
 
 WHATSAPP_CONFIG = {

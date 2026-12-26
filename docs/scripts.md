@@ -33,7 +33,8 @@ Remarks:
 ### Shared Notification Pattern
 
 Backup and restore-verification scripts optionally send status notifications
-through WhatsApp. When `WHATSAPP_ENABLED` is `True`, their settings require the
+through WhatsApp. `backup-dbs` sends one only when a run fails, and once when
+the next run succeeds. When `WHATSAPP_ENABLED` is `True`, their settings require the
 `WHATSAPP_SOCKET_PATH`, `WHATSAPP_TARGET_PERSONAL`, and a
 `WHATSAPP_TIMEOUT_SECONDS` value greater than five. The default timeout is
 60 seconds. When disabled, the jobs continue without sending a summary.
@@ -43,6 +44,11 @@ socket. `GEOFENCE_WHATSAPP_ENABLED` does not control script notifications.
 Notification failure does not change the backup or restore exit code.
 Acceptance by WhatsApp counts as success even if wacli cannot store local
 history. The sender does not automatically retry an unconfirmed send.
+
+If WhatsApp refuses or doesn't confirm a message and `EMAIL_ENABLED` is
+`True`, the message goes by email to `NOTIFICATION_EMAIL_RECIPIENT` instead.
+Settings then also require that recipient and the `SMTP_*` values. After an
+ambiguous timeout the message can arrive on both channels.
 
 The cron container mounts the wacli store read-only. Host-side
 `restore-dbs-test` uses the host socket directly and needs a user with access
@@ -74,34 +80,46 @@ summary account can alert as soon as the worker observes them. Successful
 jobs, usable alternate keys, and prior failures from before alert tracking
 started stay quiet.
 
-The command reads the existing `WHATSAPP_ENABLED`, `WHATSAPP_TARGET_PERSONAL`,
-`WHATSAPP_SOCKET_PATH`, and `WHATSAPP_TIMEOUT_SECONDS` from
-`app/config/config.py`. It accepts a direct personal contact JID. Mount the
-wacli store directory read-only so the command can connect to the existing
-socket. Problem alerts use fixed text. All messages go to the configured private
-chat.
+The command reads the shared notification settings from `app/config/config.py`,
+and only the `SMTP_*` values from the environment. It accepts a direct personal
+contact JID. Mount the wacli store directory read-only so the command can
+connect to the existing socket. Problem alerts use fixed text. All messages go
+to the configured private chat, or to `NOTIFICATION_EMAIL_RECIPIENT` if
+WhatsApp fails.
 
 `--dry-run` previews a message without changing alert state or opening the
 socket. The command exits `0` for a quiet run, successful delivery, or
 disabled notifications, and `1` for invalid configuration, state errors,
-or failed delivery. If the socket is unreachable, the next run can attempt
-delivery while the issue remains active. After a send is attempted the alert
-is recorded as reported, so a timeout after acceptance cannot cause a
-duplicate message.
+or failed delivery.
+
+`alerts.sqlite3` keeps one status for each active problem, with the channel
+that accepted it. A problem that clears is forgotten, so it can alert again.
+
+| Status | Meaning | Next run, while the problem lasts |
+| --- | --- | --- |
+| `accepted` | WhatsApp or email took the message | Stays quiet |
+| `failed` | Neither took it, and WhatsApp certainly didn't send it | Tries WhatsApp, then email |
+| `unknown` | WhatsApp may have sent it, and email didn't | Tries email only, so WhatsApp can't show it twice |
+
+An alert is saved as `unknown` before each send, in case the job dies during
+it. Alerts attempted by a version without statuses are also `unknown`, so any
+that are still active go out by email once.
 
 Set `TRANSCRIPTS_DIR` to announce recordings that are ready. This happens only
 when `--summary-exit` is passed, after the index has been refreshed. One message
 lists every new recording with its start time, length, source and summary title,
 up to ten. The first run notes existing recordings without announcing them.
 Each recording is announced once, tracked by content, so renaming a file stays
-quiet. If its summary failed, the message says so and no second message follows.
+quiet. If neither channel sent the message, the next run announces it again. An
+unconfirmed one isn't repeated. If its summary failed, the message says so and
+no second message follows.
 Pass `--summaries-waiting` when another summary pass is due straight away, so
 recordings without a summary wait for it.
 
 ### `backup-dbs`
 
 Short description:
-Backs up configured PostgreSQL databases to S3 and sends status notifications.
+Backs up configured PostgreSQL databases to S3 and reports failures.
 
 ASCII flow:
 
@@ -110,10 +128,11 @@ Load BackupDbSettings
   -> build db map
   -> for each DB:
        pg_dump
-       sanity check (file exists + non-empty)
+       sanity check (non-empty + complete)
+       replace the newest dump in DB_DUMP_DIR
        upload to S3
-  -> teardown local dump files
-  -> dispatch WhatsApp summary
+  -> teardown temporary files
+  -> after a failure, or the first success after one: send a summary
   -> exit 0 or 1
 ```
 
@@ -128,6 +147,7 @@ Configuration (`app/config/config.py`):
 - `VIDWIZ_DUMP_FILENAME`
 - `TRACKCROW_DUMP_FILENAME`
 - `SMASHDIARY_DUMP_FILENAME`
+- `DB_DUMP_DIR`
 - notification toggles and shared runtime values
 
 Secrets / connections (`.env`):
@@ -149,11 +169,16 @@ Expected output:
 - Exit code `1` when any DB backup step fails or setup fails.
 - Log output emitted to stdout/stderr; the Docker cron deployment captures it
   in `logs/cron-backup-dbs.log` on the host.
-- Local dump files are cleaned up in teardown.
+- The newest good dump of each database stays in `DB_DUMP_DIR`. Temporary files
+  are cleaned up in teardown.
 
 Remarks:
 
 - If one DB fails, script continues processing remaining targets, then returns failure overall.
+- A routine success sends nothing. A failed run leaves `.last-run-failed` in
+  `DB_DUMP_DIR`. The next good run sends one recovery message and removes the
+  marker once WhatsApp or email accepts it.
+- This job can't report that it never ran. Watch its schedule from outside.
 - Dumps cover the `public` schema plus any extensions a target lists. VidWiz lists
   `pg_trgm`, whose trigram indexes would otherwise make its dump fail to restore.
 - `pg_dump` failures report only the process exit code. Database connection

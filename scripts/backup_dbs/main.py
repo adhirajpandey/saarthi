@@ -13,7 +13,7 @@ from urllib.parse import unquote, unquote_to_bytes
 import boto3
 
 from shared.logging import setup_logging
-from shared.notifications.whatsapp import send_whatsapp_message
+from shared.notifications.notify import notify
 from shared.settings import BackupDbSettings, get_backup_db_settings
 
 logger = logging.getLogger(__name__)
@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 # All that pg_dump needs from the job, whose environment also holds other secrets.
 PG_DUMP_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ")
 DUMP_END = b"-- PostgreSQL database dump complete"
+# Left beside the dumps after a failed run, so the next good run can say it recovered.
+FAILED_RUN_MARKER = ".last-run-failed"
 
 
 class DbBackupTarget(TypedDict):
@@ -211,18 +213,24 @@ def _dispatch_notifications(
     title: str,
     output_lines: list[str],
     success: bool,
-) -> None:
+) -> bool:
+    """Send the summary. Return False if it still has to reach someone."""
     if not settings.whatsapp_enabled:
         logger.info("WhatsApp notifications are disabled; skipping backup notification")
-        return
+        return True
     try:
         summary = _build_whatsapp_summary(title, output_lines, success)
-        send_whatsapp_message(
-            message=summary,
-            whatsapp_settings=settings.whatsapp_settings_for_scripts(),
-        )
+        return notify(summary, settings.notification_settings()).accepted
     except Exception as exc:
-        logger.error("Failed to dispatch WhatsApp backup notification: %s", exc)
+        logger.error("Failed to dispatch backup notification: %s", exc)
+        return False
+
+
+def _mark_failed_run(dump_dir: Path) -> None:
+    try:
+        (dump_dir / FAILED_RUN_MARKER).touch()
+    except OSError as exc:
+        logger.warning("Could not note the failed run: %s", exc)
 
 
 def main() -> int:
@@ -288,24 +296,37 @@ def main() -> int:
             output_lines.append("\n=== Teardown ===")
             teardown(created_files)
 
-        if success:
-            output_lines.append("All backups completed successfully")
-            title = "DB Backup Success"
-        else:
-            title = "DB Backup Failed"
+        marker = dump_dir / FAILED_RUN_MARKER
+        if not success:
+            _mark_failed_run(dump_dir)
+            _dispatch_notifications(
+                settings=settings,
+                title="DB Backup Failed",
+                output_lines=output_lines,
+                success=False,
+            )
+            return 1
 
-        _dispatch_notifications(
+        logger.info("All backups completed successfully")
+        # A routine success is quiet. The first one after a failure isn't.
+        if marker.exists() and _dispatch_notifications(
             settings=settings,
-            title=title,
+            title="DB Backup Recovered",
             output_lines=output_lines,
-            success=success,
-        )
-        return 0 if success else 1
+            success=True,
+        ):
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                # The backups are fine. At worst the next run repeats this message.
+                logger.warning("Could not clear the failed-run marker: %s", exc)
+        return 0
     except Exception as exc:
         setup_logging(include_file=False)
         error_msg = f"Backup failed: {exc}"
         logger.exception(error_msg)
         if settings is not None:
+            _mark_failed_run(Path(settings.db_dump_dir))
             _dispatch_notifications(
                 settings=settings,
                 title="DB Backup Failed",

@@ -1,9 +1,11 @@
+import fcntl
 import sqlite3
 from datetime import date
 
 import pytest
 
 from scripts.transcribe_recordings import ready
+from shared.notifications.whatsapp import SendStatus
 from tests.test_recording_alerts import alert_cli  # noqa: F401
 
 
@@ -31,8 +33,8 @@ def library(tmp_path, monkeypatch, alert_cli):  # noqa: F811
             if title:
                 db.execute("insert or replace into summaries values(?,?)", (path, title))
 
-    cli, available, send = alert_cli
-    return add, cli, available, send
+    cli, send, mail = alert_cli
+    return add, cli, send, mail
 
 
 def start(cli, send):
@@ -41,7 +43,7 @@ def start(cli, send):
 
 
 def test_first_run_is_quiet_then_each_recording_is_sent_once(library):
-    add, cli, _, send = library
+    add, cli, send, _ = library
     add("old", "Old talk")
     start(cli, send)
     add("new", "Titan talk")
@@ -56,7 +58,7 @@ def test_first_run_is_quiet_then_each_recording_is_sent_once(library):
 
 
 def test_recordings_that_finish_together_share_a_message(library):
-    add, cli, _, send = library
+    add, cli, send, _ = library
     start(cli, send)
     add("b", "Second", started="2026-12-21 17:46:00")
     add("a", "First", started="2026-12-21 00:05:00", minutes=78.7, source="watch", status="review")
@@ -72,7 +74,7 @@ def test_recordings_that_finish_together_share_a_message(library):
 
 
 def test_failed_summary_is_announced_once(library):
-    add, cli, _, send = library
+    add, cli, send, _ = library
     start(cli, send)
     add("new")
     assert cli("--summary-exit", "1") == 0
@@ -85,7 +87,7 @@ def test_failed_summary_is_announced_once(library):
 
 
 def test_recording_that_arrived_during_a_summary_run_waits_for_its_title(library):
-    add, cli, _, send = library
+    add, cli, send, _ = library
     start(cli, send)
     add("first", "First")
     add("second")
@@ -98,22 +100,48 @@ def test_recording_that_arrived_during_a_summary_run_waits_for_its_title(library
     assert "Second" in send.call_args.args[0] and "First" not in send.call_args.args[0]
 
 
-def test_outage_waits_and_unconfirmed_send_is_not_repeated(library):
-    add, cli, available, send = library
+def test_email_fallback_counts_as_announced(library):
+    add, cli, send, mail = library
     start(cli, send)
     add("new", "Title")
-    available.return_value = False
+    send.return_value = SendStatus.FAILED
+    assert cli("--summary-exit", "0") == cli("--summary-exit", "0") == 0
+    send.assert_called_once()
+    mail.assert_called_once()
+    assert mail.call_args.kwargs["subject"] == "Recording ready"
+
+
+def test_outage_of_both_channels_waits_and_unconfirmed_send_is_not_repeated(library):
+    add, cli, send, mail = library
+    start(cli, send)
+    add("new", "Title")
+    mail.return_value = False
+    send.return_value = SendStatus.FAILED
+    assert cli("--summary-exit", "0") == cli("--summary-exit", "0") == 1
+    assert send.call_count == 2
+    send.return_value = SendStatus.UNKNOWN
     assert cli("--summary-exit", "0") == 1
-    send.assert_not_called()
-    available.return_value = True
-    send.return_value = False
-    assert cli("--summary-exit", "0") == 1
+    assert cli("--summary-exit", "0") == 0
+    assert send.call_count == 3
+
+
+def test_no_other_job_can_send_during_an_announcement(library, tmp_path):
+    add, cli, send, _ = library
+    start(cli, send)
+    add("new", "Title")
+
+    def second_job(*_args):
+        with (tmp_path / "alerts.lock").open("a") as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return SendStatus.ACCEPTED
+
+    send.side_effect = second_job
     assert cli("--summary-exit", "0") == 0
     send.assert_called_once()
 
 
 def test_dry_run_changes_nothing(library, tmp_path, capsys):
-    add, cli, _, send = library
+    add, cli, send, _ = library
     add("old", "Old")
     assert cli("--dry-run") == 0
     assert "would note 1 existing" in capsys.readouterr().out
@@ -128,7 +156,7 @@ def test_dry_run_changes_nothing(library, tmp_path, capsys):
 
 
 def test_missing_index_does_not_mark_anything(library, tmp_path):
-    add, cli, _, send = library
+    add, cli, send, _ = library
     index = tmp_path / "transcripts/recordings.db"
     index.rename(index.with_suffix(".bak"))
     with pytest.raises(SystemExit):

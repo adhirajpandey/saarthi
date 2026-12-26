@@ -1,4 +1,4 @@
-"""Announce newly processed recordings in one private WhatsApp message."""
+"""Announce newly processed recordings in one private message."""
 from __future__ import annotations
 
 import sqlite3
@@ -61,7 +61,7 @@ def message_for(rows, summary_failed: bool, today: date):
 
 def announce(state: Path, index: Path, settings, summary_failed=False, summaries_waiting=False, dry_run=False):
     """Send each recording once. The first run only notes what is already there."""
-    from shared.notifications.whatsapp import send_whatsapp_message, whatsapp_available
+    from shared.notifications.notify import notify
 
     rows = processed(index)
     if dry_run and not state.exists():
@@ -89,10 +89,13 @@ def announce(state: Path, index: Path, settings, summary_failed=False, summaries
             return 0
         if not new:
             return 0
-        if not whatsapp_available(settings.socket_path):
-            print("Recording messages are waiting for the WhatsApp socket.")
-            return 1
         # An unconfirmed send may still have arrived, so it is never repeated.
+        fingerprints = [(row["fingerprint"],) for row in new]
         with db:
-            db.executemany("insert or ignore into announced values(?)", [(row["fingerprint"],) for row in new])
-        return int(not send_whatsapp_message(message_for(new, summary_failed, date.today()), settings))
+            db.executemany("insert or ignore into announced values(?)", fingerprints)
+        delivery = notify(message_for(new, summary_failed, date.today()), settings)
+        if delivery.status == "failed":
+            # It certainly didn't arrive, so the next run can announce it.
+            with db:
+                db.executemany("delete from announced where fingerprint=?", fingerprints)
+        return int(not delivery.accepted)

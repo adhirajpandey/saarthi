@@ -4,8 +4,12 @@ import importlib.util
 import asyncio
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+
+from shared.notifications.notify import Delivery
+from shared.notifications.whatsapp import SendStatus
 
 _WACLI_SOCKET = "/tmp/wacli-test.sock"
 _PERSONAL_TARGET = "15550001111@s.whatsapp.net"
@@ -31,20 +35,17 @@ def test_send_personal_whatsapp_message_uses_personal_target(monkeypatch, runtim
         }
     )
     server = _load_mcp_server()
-    captured: dict[str, object] = {}
-
-    def _fake_send_whatsapp_transport(**kwargs):
-        captured.update(kwargs)
-        return True
-
+    notify = Mock(return_value=Delivery(SendStatus.ACCEPTED, "whatsapp"))
     monkeypatch.setattr(server, "setup_logging", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(server, "send_whatsapp_transport", _fake_send_whatsapp_transport)
+    monkeypatch.setattr(server, "notify", notify)
 
     result = server.send_personal_whatsapp_message(" hello ")
 
     assert result == {"success": True, "message": "Message accepted by WhatsApp"}
-    assert captured["message"] == " hello "
-    assert captured["whatsapp_settings"].target == _PERSONAL_TARGET
+    message, settings = notify.call_args.args
+    assert message == " hello "
+    assert settings.whatsapp.target == _PERSONAL_TARGET
+    assert settings.email_recipient == "owner@example.com"
 
 
 def test_send_personal_whatsapp_message_rejects_empty_message(monkeypatch, runtime_config) -> None:
@@ -58,17 +59,27 @@ def test_send_personal_whatsapp_message_rejects_empty_message(monkeypatch, runti
     server = _load_mcp_server()
     monkeypatch.setattr(
         server,
-        "send_whatsapp_transport",
-        lambda **_: pytest.fail("transport should not be called"),
+        "notify",
+        lambda *_: pytest.fail("notify should not be called"),
     )
 
     with pytest.raises(ValueError, match="message must not be empty"):
         server.send_personal_whatsapp_message("   ")
 
 
-def test_send_personal_whatsapp_message_reports_transport_failure(
+@pytest.mark.parametrize(("delivery", "expected"), [
+    (
+        Delivery(SendStatus.ACCEPTED, "email"),
+        {"success": True, "message": "WhatsApp did not confirm the message, so it was sent by email"},
+    ),
+    (Delivery(SendStatus.FAILED), {"success": False, "message": "WhatsApp send was not confirmed"}),
+    (Delivery(SendStatus.UNKNOWN), {"success": False, "message": "WhatsApp send was not confirmed"}),
+])
+def test_send_personal_whatsapp_message_reports_fallback_and_failure(
     monkeypatch,
     runtime_config,
+    delivery,
+    expected,
 ) -> None:
     runtime_config(
         {
@@ -79,11 +90,9 @@ def test_send_personal_whatsapp_message_reports_transport_failure(
     )
     server = _load_mcp_server()
     monkeypatch.setattr(server, "setup_logging", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(server, "send_whatsapp_transport", lambda **_: False)
+    monkeypatch.setattr(server, "notify", lambda *_: delivery)
 
-    result = server.send_personal_whatsapp_message("hello")
-
-    assert result == {"success": False, "message": "WhatsApp send was not confirmed"}
+    assert server.send_personal_whatsapp_message("hello") == expected
 
 
 def test_mcp_auth_check_accepts_configured_github_user(runtime_config) -> None:

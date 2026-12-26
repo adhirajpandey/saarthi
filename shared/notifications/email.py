@@ -8,6 +8,7 @@ from email.mime.text import MIMEText
 from shared.settings import SmtpSettings
 
 logger = logging.getLogger(__name__)
+_TIMEOUT_SECONDS = 30
 
 
 def send_email(
@@ -17,7 +18,8 @@ def send_email(
     smtp_settings: SmtpSettings,
     sender_name: str | None = None,
 ) -> bool:
-    """Send an email using SMTP."""
+    """Send an email using SMTP. True once the server has accepted it."""
+    accepted = False
     try:
         message = MIMEMultipart()
         if sender_name:
@@ -28,12 +30,18 @@ def send_email(
         message["Subject"] = subject
         message.attach(MIMEText(body, "plain"))
 
-        with smtplib.SMTP_SSL(smtp_settings.host, smtp_settings.port) as server:
+        with smtplib.SMTP_SSL(
+            smtp_settings.host, smtp_settings.port, timeout=_TIMEOUT_SECONDS
+        ) as server:
             server.login(smtp_settings.email, smtp_settings.app_password)
             server.sendmail(smtp_settings.email, recipient, message.as_string())
+            accepted = True
 
         logger.info(f"Email sent successfully to {recipient}")
         return True
     except (smtplib.SMTPException, OSError, TimeoutError) as exc:
+        if accepted:
+            logger.warning(f"Email sent to {recipient}, but the server closed badly: {exc}")
+            return True
         logger.error(f"Failed to send email: {exc}")
         return False

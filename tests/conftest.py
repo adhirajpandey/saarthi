@@ -121,6 +121,7 @@ def runtime_config(
         cfg["LOCATION_DB_PATH"] = str(test_workspace / "saarthi-test.db")
         cfg["GEOFENCE_MAPPING_PATH"] = str(mapping_path)
         cfg["WHATSAPP_ENABLED"] = False
+        cfg["NOTIFICATION_EMAIL_RECIPIENT"] = "owner@example.com"
         if overrides:
             cfg.update(overrides)
 

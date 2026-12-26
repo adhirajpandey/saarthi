@@ -20,7 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from shared.logging import setup_logging  # noqa: E402
-from shared.notifications.whatsapp import send_whatsapp_message as send_whatsapp_transport  # noqa: E402
+from shared.notifications.notify import notify  # noqa: E402
 from shared.settings import (  # noqa: E402
     McpSettings,
     get_cloudflare_settings,
@@ -119,23 +119,22 @@ mcp = FastMCP(
 
 
 def send_personal_whatsapp_message(message: str) -> dict[str, bool | str]:
-    """Send a WhatsApp message to the configured personal target."""
+    """Send a WhatsApp message to the configured personal target, or email it if that fails."""
     if not message.strip():
         raise ValueError("message must not be empty")
 
     settings = get_mcp_settings()
     setup_logging(settings.logging_settings())
-    sent = send_whatsapp_transport(
-        message=message,
-        whatsapp_settings=settings.whatsapp_settings_for_mcp(),
-    )
-    if sent:
+    delivery = notify(message, settings.notification_settings())
+    if delivery.channel == "email":
+        return {"success": True, "message": "WhatsApp did not confirm the message, so it was sent by email"}
+    if delivery.accepted:
         return {"success": True, "message": "Message accepted by WhatsApp"}
     return {"success": False, "message": "WhatsApp send was not confirmed"}
 
 
 def send_whatsapp_message_tool(message: str) -> dict[str, bool | str]:
-    """Send a WhatsApp message to the configured personal target."""
+    """Send a WhatsApp message to the configured personal target, or email it if that fails."""
     return send_personal_whatsapp_message(message)
 
 
