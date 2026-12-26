@@ -1,3 +1,4 @@
+import fcntl
 import sqlite3
 from datetime import date
 
@@ -122,6 +123,21 @@ def test_outage_of_both_channels_waits_and_unconfirmed_send_is_not_repeated(libr
     assert cli("--summary-exit", "0") == 1
     assert cli("--summary-exit", "0") == 0
     assert send.call_count == 3
+
+
+def test_no_other_job_can_send_during_an_announcement(library, tmp_path):
+    add, cli, send, _ = library
+    start(cli, send)
+    add("new", "Title")
+
+    def second_job(*_args):
+        with (tmp_path / "alerts.lock").open("a") as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return SendStatus.ACCEPTED
+
+    send.side_effect = second_job
+    assert cli("--summary-exit", "0") == 0
+    send.assert_called_once()
 
 
 def test_dry_run_changes_nothing(library, tmp_path, capsys):

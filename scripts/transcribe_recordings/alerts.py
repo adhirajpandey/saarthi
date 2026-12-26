@@ -7,7 +7,7 @@ import json
 import os
 import sqlite3
 from collections.abc import Mapping
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -147,39 +147,45 @@ def message_for(issues):
     return "*Recordings need attention*\n" + "\n\n".join(messages)
 
 
+@contextmanager
+def sender_lock(folder, dry_run):
+    """Let one job send at a time, without holding a SQLite write transaction over a send."""
+    if dry_run:
+        yield
+        return
+    with (folder / "alerts.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def run(folder, settings, exit_codes, sync_checks, dry_run=False):
     from shared.notifications.notify import notify
 
-    # Serialize senders, without holding a SQLite write transaction over a send.
-    lock_context = nullcontext() if dry_run else (folder / "alerts.lock").open("a")
-    with lock_context as lock:
-        if lock is not None:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        issues = job_issues(folder, f"{datetime.now():%Y-%m}")
-        with closing(open_state(folder, dry_run)) as db:
+    issues = job_issues(folder, f"{datetime.now():%Y-%m}")
+    with closing(open_state(folder, dry_run)) as db:
+        with db:
+            pending = pending_issues(db, issues, exit_codes, sync_checks, dry_run)
+        if dry_run:
+            print(message_for(pending) if pending else "No new recording alerts.")
+            return 0
+        if not pending:
+            return 0
+        # An unknown alert may already be on WhatsApp, so only email repeats it.
+        unknown = {issue for issue, status in pending.items() if status == "unknown"}
+        failed = False
+        for batch, email_only in ((pending.keys() - unknown, False), (unknown, True)):
+            if not batch:
+                continue
+            # If this job dies during the send, the next run finds it unknown.
             with db:
-                pending = pending_issues(db, issues, exit_codes, sync_checks, dry_run)
-            if dry_run:
-                print(message_for(pending) if pending else "No new recording alerts.")
-                return 0
-            if not pending:
-                return 0
-            # An unknown alert may already be on WhatsApp, so only email repeats it.
-            unknown = {issue for issue, status in pending.items() if status == "unknown"}
-            failed = False
-            for batch, email_only in ((pending.keys() - unknown, False), (unknown, True)):
-                if not batch:
-                    continue
-                # If this job dies during the send, the next run finds it unknown.
-                with db:
-                    record_alerts(db, batch, "unknown")
-                delivery = notify(message_for(batch), settings, email_only=email_only)
-                with db:
-                    record_alerts(db, batch, str(delivery.status), delivery.channel)
-                if not delivery.accepted:
-                    print("Recording alerts were not delivered.")
-                    failed = True
-            return int(failed)
+                record_alerts(db, batch, "unknown")
+            delivery = notify(message_for(batch), settings, email_only=email_only)
+            with db:
+                record_alerts(db, batch, str(delivery.status), delivery.channel)
+            if not delivery.accepted:
+                print("Recording alerts were not delivered.")
+                failed = True
+        return int(failed)
 
 
 def main():
@@ -202,18 +208,19 @@ def main():
         return 0
     try:
         folder = Path(os.environ["TRANSCRIPTION_STATE_DIR"]).resolve(strict=True)
-        failed = run(
-            folder, settings, {"transcription": args.transcription_exit, "summary": args.summary_exit},
-            {"sync-stale": args.sync_stale, "watch-incomplete": args.watch_incomplete},
-            dry_run=args.dry_run,
-        )
-        transcripts = os.getenv("TRANSCRIPTS_DIR")
-        if transcripts and (args.dry_run or args.summary_exit not in (None, 75)):
-            failed = ready.announce(
-                folder / STATE_DB, Path(transcripts) / "recordings.db", settings,
-                summary_failed=bool(args.summary_exit), summaries_waiting=args.summaries_waiting,
+        with sender_lock(folder, args.dry_run):
+            failed = run(
+                folder, settings, {"transcription": args.transcription_exit, "summary": args.summary_exit},
+                {"sync-stale": args.sync_stale, "watch-incomplete": args.watch_incomplete},
                 dry_run=args.dry_run,
-            ) or failed
+            )
+            transcripts = os.getenv("TRANSCRIPTS_DIR")
+            if transcripts and (args.dry_run or args.summary_exit not in (None, 75)):
+                failed = ready.announce(
+                    folder / STATE_DB, Path(transcripts) / "recordings.db", settings,
+                    summary_failed=bool(args.summary_exit), summaries_waiting=args.summaries_waiting,
+                    dry_run=args.dry_run,
+                ) or failed
         return failed
     except (KeyError, OSError, sqlite3.Error, ValueError):
         parser.exit(1, "Could not read or update recording message state.\n")
