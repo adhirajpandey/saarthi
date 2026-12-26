@@ -18,7 +18,8 @@ def send_email(
     smtp_settings: SmtpSettings,
     sender_name: str | None = None,
 ) -> bool:
-    """Send an email using SMTP."""
+    """Send an email using SMTP. True once the server has accepted it."""
+    accepted = False
     try:
         message = MIMEMultipart()
         if sender_name:
@@ -34,9 +35,13 @@ def send_email(
         ) as server:
             server.login(smtp_settings.email, smtp_settings.app_password)
             server.sendmail(smtp_settings.email, recipient, message.as_string())
+            accepted = True
 
         logger.info(f"Email sent successfully to {recipient}")
         return True
     except (smtplib.SMTPException, OSError, TimeoutError) as exc:
+        if accepted:
+            logger.warning(f"Email sent to {recipient}, but the server closed badly: {exc}")
+            return True
         logger.error(f"Failed to send email: {exc}")
         return False
