@@ -315,7 +315,11 @@ def main() -> int:
             output_lines=output_lines,
             success=True,
         ):
-            marker.unlink(missing_ok=True)
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                # The backups are fine. At worst the next run repeats this message.
+                logger.warning("Could not clear the failed-run marker: %s", exc)
         return 0
     except Exception as exc:
         setup_logging(include_file=False)

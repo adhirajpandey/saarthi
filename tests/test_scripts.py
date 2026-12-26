@@ -747,6 +747,24 @@ def test_backup_dbs_main_is_quiet_until_a_failure_and_reports_recovery_once(
     assert _run_backup_main(monkeypatch, settings) == (0, [])
 
 
+def test_backup_dbs_main_stays_successful_when_the_marker_cannot_be_cleared(
+    monkeypatch, tmp_path: Path
+) -> None:
+    (tmp_path / FAILED_RUN_MARKER).touch()
+
+    def _refuse(self, missing_ok=False):
+        raise PermissionError("read-only")
+
+    _fake_pg_dump(monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(backup_dbs_main.Path, "unlink", _refuse)
+        exit_code, messages = _run_backup_main(
+            patch, _backup_db_settings(db_dump_dir=str(tmp_path))
+        )
+    assert exit_code == 0
+    assert [message.splitlines()[0] for message in messages] == ["DB Backup Recovered (SUCCESS)"]
+
+
 def test_backup_dbs_main_keeps_newest_dumps_owner_only(monkeypatch, tmp_path: Path) -> None:
     dump_dir = tmp_path / "db-dumps"
     dump_dir.mkdir(mode=0o755)
