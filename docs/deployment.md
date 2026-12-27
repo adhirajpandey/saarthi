@@ -177,26 +177,23 @@ token file. The Habitat Shed deployment instead mounts the writable
 
 ## Connect Habitat's wacli service
 
-Use the existing paired secondary account in Shed's
-`black-box/services/wacli` deployment. Follow the
-[wacli runbook](https://github.com/adhirajpandey/shed/blob/main/black-box/services/wacli/README.md)
-for pairing and session recovery.
+Use the existing paired secondary account in the wacli deployment folder.
+Follow the runbook there for pairing and session recovery.
 
 Keep wacli pinned to commit `97e14efdf91a7c9de1b68845321eb6355943b5f5`.
 Saarthi uses its internal version-1 socket protocol. Retain `--send-spacing 1s`
 in the sync command so queued requests respect their send deadlines.
 
-Apply wacli configuration from its deployment directory:
+Apply wacli configuration from the wacli deployment folder:
 
 ```bash
-cd /home/adhiraj/projects/shed/black-box/services/wacli
 docker compose up -d
 ```
 
-Rebuild both Saarthi images when changing the sender or its dependencies:
+Rebuild both Saarthi images when changing the sender or its dependencies. Run
+this from Saarthi's deployment folder:
 
 ```bash
-cd /home/adhiraj/projects/shed/black-box/projects/saarthi
 docker compose --profile cron build saarthi-api saarthi-cron
 docker compose up -d --no-build saarthi-api saarthi-mcp
 ```
@@ -311,11 +308,11 @@ to host cron and do not run it through `saarthi-cron`. The script uses the
 host's Docker CLI to start and remove disposable PostgreSQL containers; the ops
 container intentionally has no Docker socket mount.
 
-On black-box, the git-ignored `app/config/config.py` links to
-`/home/adhiraj/projects/shed/black-box/projects/saarthi/config.py`, and `.env`
-links to that deployment's `.env`. Preserve these links so manual restore
-checks use the same notification settings as the containers. On another host,
-create local config files and supply that host's connection values.
+On the deployment host, link the git-ignored `app/config/config.py` to the
+deployment's `config.py`, and link `.env` to the env file the nightly jobs use.
+Preserve these links so manual restore checks use the same notification settings
+as the containers. On another host, create local config files and supply that
+host's connection values.
 
 Run as `adhiraj` on black-box to access the owner-only wacli socket directly.
 `WHATSAPP_SOCKET_PATH` has the same absolute value on the host and in the
