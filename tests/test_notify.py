@@ -43,7 +43,7 @@ def mailbox(monkeypatch):
             sent.append((recipient, message_from_string(raw)))
 
     monkeypatch.setattr(
-        "shared.notifications.email.smtplib.SMTP_SSL", lambda *_args, **_kwargs: _FakeServer()
+        "shared.notifications.email._SmtpServer", lambda *_args, **_kwargs: _FakeServer()
     )
     return sent
 

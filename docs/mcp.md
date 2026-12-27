@@ -150,7 +150,8 @@ Remarks:
 - If WhatsApp refuses or doesn't confirm the message and `EMAIL_ENABLED` is
   true, it goes by email to `NOTIFICATION_EMAIL_RECIPIENT`. After an ambiguous
   timeout it can arrive on both.
-- Failure means neither channel accepted it. The sender does not retry. Check
+- Failure means neither channel accepted it. WhatsApp is tried once. Email is
+  tried up to three times if the server can't be reached or refuses temporarily. Check
   the recipient's chat before manually repeating an unconfirmed send.
 - The MCP server defines the tool boundary; actual sending is performed by
   `shared.notifications.notify`.

@@ -36,7 +36,7 @@ def side_effect_guard(monkeypatch):
         def __init__(self, *_args, **_kwargs):
             raise AssertionError(
                 "Real SMTP is blocked in tests. "
-                "Mock shared.notifications.email.smtplib.SMTP_SSL explicitly."
+                "Mock shared.notifications.email._SmtpServer explicitly."
             )
 
     monkeypatch.setattr("subprocess.run", _blocked_subprocess_run)
@@ -51,7 +51,7 @@ def side_effect_guard(monkeypatch):
             socket=_blocked_whatsapp_socket,
         ),
     )
-    monkeypatch.setattr("shared.notifications.email.smtplib.SMTP_SSL", _BlockedSmtpServer)
+    monkeypatch.setattr("shared.notifications.email._SmtpServer", _BlockedSmtpServer)
 
 
 @pytest.fixture(autouse=True)

@@ -288,7 +288,9 @@ GDrive backup, and Shikari runtimes.
 
 ### Notification Transports (`shared/notifications/*`)
 
-- SMTP email
+- SMTP email. Connection failures and temporary (4xx) refusals get up to three
+  attempts, none started more than about a minute after the first. A message
+  that may already have been accepted is never repeated.
 - WhatsApp via the existing wacli sync process's Unix socket
 
 MCP and the operational scripts send personal messages through
