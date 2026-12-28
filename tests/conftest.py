@@ -91,6 +91,7 @@ def runtime_config(
 
     env_vars = {
         "ADMIN_TOKEN": "test-admin-token",
+        "WHEREABOUTS_TOKEN": "test-whereabouts-token-0123456789",
         "MCP_PUBLIC_BASE_URL": "https://saarthi.example.com",
         "MCP_GITHUB_CLIENT_ID": "test-github-client-id",
         "MCP_GITHUB_CLIENT_SECRET": "test-github-client-secret",
@@ -120,6 +121,8 @@ def runtime_config(
         cfg = copy.deepcopy(_BASE_CONFIG)
         cfg["LOCATION_DB_PATH"] = str(test_workspace / "saarthi-test.db")
         cfg["GEOFENCE_MAPPING_PATH"] = str(mapping_path)
+        cfg["PRIVATE_PLACES_PATH"] = str(test_workspace / "private_places.json")
+        cfg["PLACE_NAMES_PATH"] = str(test_workspace / "place_names.tsv")
         cfg["WHATSAPP_ENABLED"] = False
         cfg["NOTIFICATION_EMAIL_RECIPIENT"] = "owner@example.com"
         if overrides:

@@ -5,12 +5,13 @@ import sqlite3
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
 
-from app.api.schemas import MeLocationRequest, MeLocationResponse
-from app.dependencies.auth import require_admin_token
+from app.api.schemas import MeLocationRequest, MeLocationResponse, WhereaboutsResponse
+from app.dependencies.auth import require_admin_token, require_whereabouts_token
 from app.dependencies.config import get_settings
 from app.errors import AppError
 from app.services.geofence_engine import GeofenceArea, run_geofence_engine
 from app.services.location import save_location_ping
+from app.services.whereabouts import find_whereabouts, parse_fix_time
 from shared.settings import ApiSettings
 
 router = APIRouter(prefix="/me", tags=["Me"])
@@ -34,6 +35,7 @@ async def create_me_location(
             db_path=settings.location_db_path,
             latitude=payload.latitude,
             longitude=payload.longitude,
+            fixed_at=parse_fix_time(payload.fix_time),
         )
     except (sqlite3.Error, RuntimeError):
         logger.exception("Failed to persist location ping")
@@ -55,4 +57,26 @@ async def create_me_location(
         success=True,
         id=stored.id,
         timestamp=stored.timestamp,
+    )
+
+
+@router.get(
+    "/whereabouts",
+    response_model=WhereaboutsResponse,
+    dependencies=[Depends(require_whereabouts_token)],
+)
+async def read_whereabouts(
+    request: Request,
+    settings: ApiSettings = Depends(get_settings),
+) -> WhereaboutsResponse:
+    """Return the latest position as a place name, if it is recent enough."""
+    found = await find_whereabouts(settings, request.app.state.geofence_mapping)
+    if found is None:
+        return WhereaboutsResponse(available=False)
+    return WhereaboutsResponse(
+        available=True,
+        place=found.place,
+        moving=found.moving,
+        seen_at=found.seen_at,
+        minutes_ago=found.minutes_ago,
     )

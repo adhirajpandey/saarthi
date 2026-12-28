@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 ENV_OWNED_KEYS = frozenset(
     {
         "ADMIN_TOKEN",
+        "WHEREABOUTS_TOKEN",
         "MCP_PUBLIC_BASE_URL",
         "MCP_GITHUB_CLIENT_ID",
         "MCP_GITHUB_CLIENT_SECRET",
@@ -65,6 +66,8 @@ API_CONFIG_KEYS = frozenset(
         "APP_NAME",
         "LOCATION_DB_PATH",
         "GEOFENCE_MAPPING_PATH",
+        "PRIVATE_PLACES_PATH",
+        "PLACE_NAMES_PATH",
         "GEOFENCE_SUBJECT_TEMPLATE",
         "GEOFENCE_WHATSAPP_ENABLED",
         "GEOFENCE_EMAIL_TEMPLATE",
@@ -385,7 +388,10 @@ class ApiSettings(RuntimeSettings):
     app_name: str
     location_db_path: str
     geofence_mapping_path: str
+    private_places_path: str
+    place_names_path: str
     admin_token: str
+    whereabouts_token: str = Field(min_length=32)
     health_cache_ttl_seconds: int = Field(gt=0)
     geofence_subject_template: str
     geofence_whatsapp_enabled: bool

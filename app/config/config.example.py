@@ -8,6 +8,11 @@ APP_CONFIG = {
     "APP_NAME": "SAARTHI",
     "LOCATION_DB_PATH": "data/saarthi.db",
     "GEOFENCE_MAPPING_PATH": "data/geofence_mapping.json",
+    # Places only GET /me/whereabouts knows: {"named": [...], "hidden": [...]}, each in the
+    # shape of a geofence. A named place never triggers a message. A hidden one shows as "out".
+    "PRIVATE_PLACES_PATH": "data/private_places.json",
+    # Tab-separated OpenStreetMap places: English name, name, kind, latitude, longitude.
+    "PLACE_NAMES_PATH": "data/place_names.tsv",
     "HEALTH_CACHE_TTL_SECONDS": 60,
 }
 
