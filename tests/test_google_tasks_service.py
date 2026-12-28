@@ -9,6 +9,7 @@ import httplib2
 import pytest
 from googleapiclient.errors import HttpError
 
+from app.services.google_tasks import client as google_tasks_client
 from app.services.google_tasks.client import (
     TASKS_SCOPE,
     GoogleTasksApiError,
@@ -313,8 +314,41 @@ def test_run_oauth_bootstrap_writes_token_file_atomically(
 
     assert result == token_path
     assert json.loads(token_path.read_text(encoding="utf-8"))["refresh_token"] == "refresh-token"
-    assert token_path.stat().st_mode & 0o777 == 0o644
+    assert token_path.stat().st_mode & 0o777 == 0o600
     assert list(test_workspace.glob("google-token.json.*.tmp")) == []
+
+
+def test_token_rewrite_tightens_mode_and_keeps_owner(monkeypatch, test_workspace: Path) -> None:
+    token_path = test_workspace / "google-token.json"
+    token_path.write_text("{}", encoding="utf-8")
+    token_path.chmod(0o644)
+    owner = token_path.stat()
+    chowned: list[tuple[int, int]] = []
+    monkeypatch.setattr(google_tasks_client.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        google_tasks_client.os, "chown", lambda _path, uid, gid: chowned.append((uid, gid))
+    )
+
+    google_tasks_client._write_token_file(token_path, '{"token":"new"}')
+
+    assert token_path.read_text(encoding="utf-8") == '{"token":"new"}'
+    assert token_path.stat().st_mode & 0o777 == 0o600
+    assert chowned == [(owner.st_uid, owner.st_gid)]
+
+
+def test_token_rewrite_as_ordinary_user_does_not_change_owner(
+    monkeypatch, test_workspace: Path
+) -> None:
+    token_path = test_workspace / "google-token.json"
+    token_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(google_tasks_client.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(
+        google_tasks_client.os, "chown", lambda *_args: pytest.fail("chown needs root")
+    )
+
+    google_tasks_client._write_token_file(token_path, "{}")
+
+    assert token_path.stat().st_mode & 0o777 == 0o600
 
 
 def test_run_oauth_bootstrap_preserves_existing_token_file_on_failure(
