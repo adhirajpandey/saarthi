@@ -29,3 +29,18 @@ async def require_admin_token(
         raise AppError(status_code=401, code="unauthorized", message="Invalid admin token")
 
     return "admin"
+
+
+async def require_whereabouts_token(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(http_bearer)],
+    settings: Annotated[ApiSettings, Depends(get_settings)],
+) -> str:
+    """Validate the read-only token, which opens the whereabouts lookup and nothing else."""
+    if credentials is None:
+        raise AppError(status_code=401, code="unauthorized", message="Missing bearer token")
+
+    if not secrets.compare_digest(credentials.credentials, settings.whereabouts_token):
+        logger.warning("Invalid whereabouts token provided")
+        raise AppError(status_code=401, code="unauthorized", message="Invalid whereabouts token")
+
+    return "whereabouts"

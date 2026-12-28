@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -41,9 +41,21 @@ class GeofenceEventResponse(BaseModel):
 class MeLocationRequest(BaseModel):
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
+    # When the phone measured this position. Accepted in any shape, so a bad value never costs a ping.
+    fix_time: Any = None
 
 
 class MeLocationResponse(BaseModel):
     success: bool
     id: int
     timestamp: datetime
+
+
+class WhereaboutsResponse(BaseModel):
+    """A place name and its age. Never coordinates."""
+
+    available: bool
+    place: str | None = None
+    moving: bool | None = None
+    seen_at: datetime | None = None
+    minutes_ago: int | None = None

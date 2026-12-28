@@ -20,6 +20,7 @@ class LocationRecord:
     latitude: float
     longitude: float
     timestamp: datetime
+    fixed_at: datetime | None = None
 
 
 _CREATE_LOCATION_TABLE_SQL = """
@@ -27,7 +28,8 @@ CREATE TABLE IF NOT EXISTS me_locations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     latitude REAL NOT NULL,
     longitude REAL NOT NULL,
-    recorded_at TEXT NOT NULL
+    recorded_at TEXT NOT NULL,
+    fixed_at TEXT
 )
 """
 
@@ -51,20 +53,33 @@ def initialize_location_db(db_path: str) -> None:
 
     with sqlite3.connect(resolved_path) as conn:
         conn.execute(_CREATE_LOCATION_TABLE_SQL)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(me_locations)")}
+        if "fixed_at" not in columns:
+            conn.execute("ALTER TABLE me_locations ADD COLUMN fixed_at TEXT")
         conn.execute(_CREATE_LOCATION_RECORDED_AT_INDEX_SQL)
         conn.execute(_CREATE_GEOFENCE_MESSAGE_STATE_TABLE_SQL)
         conn.commit()
 
 
-def _insert_location(db_path: str, latitude: float, longitude: float) -> StoredLocation:
+def _insert_location(
+    db_path: str,
+    latitude: float,
+    longitude: float,
+    fixed_at: datetime | None = None,
+) -> StoredLocation:
     timestamp = datetime.now(UTC)
     with sqlite3.connect(db_path) as conn:
         cursor = conn.execute(
             """
-            INSERT INTO me_locations (latitude, longitude, recorded_at)
-            VALUES (?, ?, ?)
+            INSERT INTO me_locations (latitude, longitude, recorded_at, fixed_at)
+            VALUES (?, ?, ?, ?)
             """,
-            (latitude, longitude, timestamp.isoformat()),
+            (
+                latitude,
+                longitude,
+                timestamp.isoformat(),
+                fixed_at.isoformat() if fixed_at else None,
+            ),
         )
         conn.commit()
 
@@ -79,7 +94,7 @@ def _fetch_latest_location_records(db_path: str, limit: int) -> list[LocationRec
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT id, latitude, longitude, recorded_at
+            SELECT id, latitude, longitude, recorded_at, fixed_at
             FROM me_locations
             ORDER BY id DESC
             LIMIT ?
@@ -93,14 +108,20 @@ def _fetch_latest_location_records(db_path: str, limit: int) -> list[LocationRec
             latitude=row[1],
             longitude=row[2],
             timestamp=datetime.fromisoformat(row[3]),
+            fixed_at=datetime.fromisoformat(row[4]) if row[4] else None,
         )
         for row in rows
     ]
 
 
-async def save_location_ping(db_path: str, latitude: float, longitude: float) -> StoredLocation:
+async def save_location_ping(
+    db_path: str,
+    latitude: float,
+    longitude: float,
+    fixed_at: datetime | None = None,
+) -> StoredLocation:
     """Persist a location ping in SQLite."""
-    return await run_in_threadpool(_insert_location, db_path, latitude, longitude)
+    return await run_in_threadpool(_insert_location, db_path, latitude, longitude, fixed_at)
 
 
 async def get_latest_location_records(db_path: str, limit: int) -> list[LocationRecord]:
