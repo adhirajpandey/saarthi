@@ -333,6 +333,8 @@ not place production data inside the Git checkout.
 
 - `LOCATION_DB_PATH`: SQLite location history
 - `GEOFENCE_MAPPING_PATH`: geofence definitions
+- `PRIVATE_PLACES_PATH`: named and hidden places that only `GET /me/whereabouts` uses, read on every lookup
+- `PLACE_NAMES_PATH`: tab-separated place names with positions, read when the position is outside every named, hidden and geofenced place. The list comes from OpenStreetMap (© OpenStreetMap contributors, ODbL)
 - `HEALTH_CACHE_TTL_SECONDS`: per-process health response cache TTL
 - `GEOFENCE_SUBJECT_TEMPLATE`: geofence email subject format
 - `GEOFENCE_EMAIL_TEMPLATE`: geofence email body format using `{area}` and `{event}`

@@ -48,6 +48,7 @@ cp .env.example .env
   `GEOFENCE_WHATSAPP_EXITED_TEMPLATE` settings. Keep email enabled when the
   family WhatsApp channel is disabled.
 - `.env`: authentication, secrets, and connection values (`ADMIN_TOKEN`,
+  `WHEREABOUTS_TOKEN` with at least 32 characters,
   `MCP_PUBLIC_BASE_URL`, `MCP_GITHUB_CLIENT_ID`,
   `MCP_GITHUB_CLIENT_SECRET`, `MCP_GITHUB_ALLOWED_USER_ID`,
   `MCP_OAUTH_JWT_SIGNING_KEY`, `MCP_STATIC_BEARER_TOKEN`,

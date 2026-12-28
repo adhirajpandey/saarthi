@@ -8,6 +8,8 @@ Protected endpoints require:
 
 - Header: `Authorization: Bearer <ADMIN_TOKEN>`
 
+`GET /me/whereabouts` takes `WHEREABOUTS_TOKEN` instead.
+
 If token is missing or invalid, response is:
 
 ```json
@@ -41,7 +43,7 @@ Client Request
     v
 FastAPI Router
     |
-    +--> (If protected) Admin token validation
+    +--> (If protected) Token validation
     |
     v
 Service Layer
@@ -176,6 +178,35 @@ Remarks:
   `GEOFENCE_WHATSAPP_ENTERED_TEMPLATE` for `entered` and
   `GEOFENCE_WHATSAPP_EXITED_TEMPLATE` for `exited`.
 
+### `GET /me/whereabouts`
+
+Short description:
+Returns the latest position as a place name. It never returns coordinates.
+
+Expected input:
+
+- `Authorization: Bearer <WHEREABOUTS_TOKEN>`. This token opens only this endpoint, and `ADMIN_TOKEN` doesn't open it.
+
+Expected output (`200`):
+
+```json
+{
+  "available": true,
+  "place": "near Lalbagh, Bengaluru",
+  "moving": false,
+  "seen_at": "2026-03-14T07:04:00Z",
+  "minutes_ago": 4
+}
+```
+
+Remarks:
+
+- `available` is `false`, and the other fields are `null`, when there is no position, the last one is over 60 minutes old, or the lookup fails.
+- `place` is the name of a named place or geofence when the position is inside one. Otherwise it is `near` and the closest names from `PLACE_NAMES_PATH`.
+- `place` is `out` inside a hidden place, and where no known place is near.
+- `moving` is `true` when the last two positions are over 500 m apart and within 15 minutes. It is always `false` inside a named place or geofence, and when `place` is `out`.
+- `seen_at` is the phone's `fix_time` or the time the API received the position, whichever is older.
+
 ### `POST /me/location`
 
 Short description:
@@ -210,7 +241,8 @@ Body:
 ```json
 {
   "latitude": 12.9716,
-  "longitude": 77.5946
+  "longitude": 77.5946,
+  "fix_time": "2026-3-14 12:34:00"
 }
 ```
 
@@ -218,6 +250,12 @@ Validation constraints:
 
 - `latitude`: `-90` to `90`
 - `longitude`: `-180` to `180`
+- `fix_time`: optional. When the phone measured this position. The API accepts:
+  - epoch seconds (10 digits) or milliseconds (13 digits)
+  - India time as year, month, day, hour, minute and second, such as
+    `2026-3-14 12:34:00`. Leading zeros and the separators don't matter.
+
+  The API ignores a value it can't read and still stores the position.
 
 Expected output:
 
