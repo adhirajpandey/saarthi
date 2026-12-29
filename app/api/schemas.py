@@ -59,3 +59,8 @@ class WhereaboutsResponse(BaseModel):
     moving: bool | None = None
     seen_at: datetime | None = None
     minutes_ago: int | None = None
+
+
+class RecordingReceipt(BaseModel):
+    filename: str
+    sha256: str

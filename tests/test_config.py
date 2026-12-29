@@ -738,3 +738,28 @@ def test_api_settings_reject_non_positive_health_cache_ttl(runtime_config) -> No
 
     with pytest.raises(ValueError, match="health_cache_ttl_seconds"):
         get_api_settings()
+
+
+def test_watch_upload_requires_a_private_destination_and_dedicated_token(monkeypatch, tmp_path):
+    assert get_api_settings().watch_recordings_token is None
+    monkeypatch.setenv("WATCH_RECORDINGS_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="together"):
+        get_api_settings()
+
+    for token in ("too-short", "bad " * 12, "test-whereabouts-token-0123456789"):
+        monkeypatch.setenv("WATCH_RECORDINGS_TOKEN", token)
+        with pytest.raises(ValueError) as error:
+            get_api_settings()
+        assert token not in str(error.value)
+
+    token = "test-watch-recordings-token-123456789"
+    monkeypatch.setenv("WATCH_RECORDINGS_TOKEN", token)
+    settings = get_api_settings()
+    assert settings.watch_recordings_dir == tmp_path
+    assert token not in repr(settings)
+    monkeypatch.setenv("WATCH_RECORDINGS_DIR", "relative")
+    with pytest.raises(ValueError, match="absolute"):
+        get_api_settings()
+    monkeypatch.delenv("WATCH_RECORDINGS_DIR")
+    with pytest.raises(ValueError, match="together"):
+        get_api_settings()

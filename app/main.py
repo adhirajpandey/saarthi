@@ -4,7 +4,7 @@ import logging
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from app.api.routers import geofence, health, me
+from app.api.routers import geofence, health, me, recordings
 from app.errors import AppError
 from app.services.geofence_engine import load_geofence_mapping
 from app.services.health import HealthResponseCache
@@ -44,6 +44,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(geofence.router)
     app.include_router(me.router)
+    app.include_router(recordings.router)
 
     @app.get("/", tags=["Root"])
     async def read_root():

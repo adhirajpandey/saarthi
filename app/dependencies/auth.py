@@ -2,6 +2,7 @@
 
 import logging
 import secrets
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends
@@ -44,3 +45,18 @@ async def require_whereabouts_token(
         raise AppError(status_code=401, code="unauthorized", message="Invalid whereabouts token")
 
     return "whereabouts"
+
+
+async def require_watch_recordings_token(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(http_bearer)],
+    settings: Annotated[ApiSettings, Depends(get_settings)],
+) -> Path:
+    """Return the configured destination only to the upload-only bearer."""
+    token = settings.watch_recordings_token
+    if not token or settings.watch_recordings_dir is None:
+        raise AppError(503, "uploads_disabled", "Recording uploads are disabled")
+    if credentials is None or not secrets.compare_digest(
+        credentials.credentials.encode(), token.encode()
+    ):
+        raise AppError(401, "unauthorized", "Missing or invalid upload token")
+    return settings.watch_recordings_dir
