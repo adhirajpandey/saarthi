@@ -222,7 +222,13 @@ def _read_token_info(settings: GoogleTasksSettings) -> dict[str, Any]:
 
 
 def _write_token_file(token_path: Path, token_json: str) -> None:
+    """Replace the token file, readable by its owner only.
+
+    A refresh running as root keeps the file's owner, so that the user who owns
+    the file can still read it.
+    """
     token_path.parent.mkdir(parents=True, exist_ok=True)
+    previous = token_path.stat() if token_path.exists() else None
     with tempfile.NamedTemporaryFile(
         "w",
         encoding="utf-8",
@@ -233,7 +239,9 @@ def _write_token_file(token_path: Path, token_json: str) -> None:
     ) as tmp_file:
         tmp_file.write(token_json)
         tmp_path = Path(tmp_file.name)
-    tmp_path.chmod(0o644)
+    tmp_path.chmod(0o600)
+    if previous is not None and os.geteuid() == 0:
+        os.chown(tmp_path, previous.st_uid, previous.st_gid)
     os.replace(tmp_path, token_path)
 
 
