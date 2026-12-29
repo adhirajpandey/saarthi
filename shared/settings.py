@@ -15,6 +15,8 @@ ENV_OWNED_KEYS = frozenset(
     {
         "ADMIN_TOKEN",
         "WHEREABOUTS_TOKEN",
+        "WATCH_RECORDINGS_TOKEN",
+        "WATCH_RECORDINGS_DIR",
         "MCP_PUBLIC_BASE_URL",
         "MCP_GITHUB_CLIENT_ID",
         "MCP_GITHUB_CLIENT_SECRET",
@@ -392,6 +394,8 @@ class ApiSettings(RuntimeSettings):
     place_names_path: str
     admin_token: str
     whereabouts_token: str = Field(min_length=32)
+    watch_recordings_token: str | None = Field(default=None, min_length=32, repr=False)
+    watch_recordings_dir: Path | None = None
     health_cache_ttl_seconds: int = Field(gt=0)
     geofence_subject_template: str
     geofence_whatsapp_enabled: bool
@@ -400,6 +404,18 @@ class ApiSettings(RuntimeSettings):
     geofence_whatsapp_exited_template: str
     geofence_updates_recipient: str
     geofence_sender_name: str | None
+
+    @model_validator(mode="after")
+    def _validate_watch_upload(self) -> "ApiSettings":
+        token, directory = self.watch_recordings_token, self.watch_recordings_dir
+        if (token is None) != (directory is None):
+            raise ValueError("Set WATCH_RECORDINGS_TOKEN and WATCH_RECORDINGS_DIR together")
+        if token is not None:
+            if not re.fullmatch(r"[!-~]+", token) or token in (self.admin_token, self.whereabouts_token):
+                raise ValueError("WATCH_RECORDINGS_TOKEN must be a separate printable bearer token")
+        if directory is not None and not directory.is_absolute():
+            raise ValueError("WATCH_RECORDINGS_DIR must be an absolute path")
+        return self
 
     @model_validator(mode="after")
     def _validate_api_notification_channels(self) -> "ApiSettings":
