@@ -17,7 +17,7 @@ Docker service:
 Production client endpoint:
 
 ```text
-https://saarthi.adhirajpandey.tech/mcp
+https://saarthi.example.com/mcp
 ```
 
 Repository-local host endpoint:
@@ -76,13 +76,13 @@ ${MCP_PUBLIC_BASE_URL}/auth/callback
 production deployment, the callback is:
 
 ```text
-https://saarthi.adhirajpandey.tech/auth/callback
+https://saarthi.example.com/auth/callback
 ```
 
 Configure and authenticate Codex with:
 
 ```bash
-codex mcp add saarthi --url https://saarthi.adhirajpandey.tech/mcp
+codex mcp add saarthi --url https://saarthi.example.com/mcp
 codex mcp login saarthi
 codex mcp get saarthi
 ```
@@ -91,7 +91,7 @@ The equivalent Codex MCP config contains only the streamable HTTP URL:
 
 ```toml
 [mcp_servers.saarthi]
-url = "https://saarthi.adhirajpandey.tech/mcp"
+url = "https://saarthi.example.com/mcp"
 ```
 
 ## Tools
@@ -236,7 +236,7 @@ Expected input:
 
 ```json
 {
-  "name": "adhirajpandey.tech",
+  "name": "example.com",
   "status": "active",
   "page": 1,
   "per_page": 10
@@ -252,7 +252,7 @@ Success:
   "success": true,
   "count": 1,
   "filters": {
-    "name": "adhirajpandey.tech",
+    "name": "example.com",
     "status": "active",
     "page": 1,
     "per_page": 10
@@ -260,7 +260,7 @@ Success:
   "zones": [
     {
       "id": "8ed154052fec209b922b5f9877d4c6c5",
-      "name": "adhirajpandey.tech",
+      "name": "example.com",
       "status": "active",
       "paused": false,
       "type": "full",
@@ -288,7 +288,7 @@ Expected input:
 
 ```json
 {
-  "zone_name": "adhirajpandey.tech",
+  "zone_name": "example.com",
   "type": "CNAME",
   "proxied": true,
   "page": 1,
@@ -306,7 +306,7 @@ Success:
   "count": 1,
   "filters": {
     "zone_id": "8ed154052fec209b922b5f9877d4c6c5",
-    "zone_name": "adhirajpandey.tech",
+    "zone_name": "example.com",
     "type": "CNAME",
     "name": null,
     "content": null,
@@ -318,8 +318,8 @@ Success:
     {
       "id": "0cbc6033384a922aba0c768da8390e81",
       "zone_id": "8ed154052fec209b922b5f9877d4c6c5",
-      "zone_name": "adhirajpandey.tech",
-      "name": "saarthi.adhirajpandey.tech",
+      "zone_name": "example.com",
+      "name": "saarthi.example.com",
       "type": "CNAME",
       "content": "fc13605b-9729-4162-bd26-679a6fd134ff.cfargotunnel.com",
       "proxied": true,
@@ -347,7 +347,7 @@ Expected input:
 
 ```json
 {
-  "zone_name": "adhirajpandey.tech",
+  "zone_name": "example.com",
   "record_id": "0cbc6033384a922aba0c768da8390e81"
 }
 ```
@@ -362,8 +362,8 @@ Success:
   "record": {
     "id": "0cbc6033384a922aba0c768da8390e81",
     "zone_id": "8ed154052fec209b922b5f9877d4c6c5",
-    "zone_name": "adhirajpandey.tech",
-    "name": "saarthi.adhirajpandey.tech",
+    "zone_name": "example.com",
+    "name": "saarthi.example.com",
     "type": "CNAME",
     "content": "fc13605b-9729-4162-bd26-679a6fd134ff.cfargotunnel.com",
     "proxied": true,
@@ -1324,11 +1324,10 @@ Remarks:
 - The Notion integration must be shared with all configured Notion databases.
 - `TRACKCROW_MCP_USER_UUID` fixes the Trackcrow user scope for transaction
   searches.
-- `saarthi-mcp` mounts the wacli store read-only at `/srv/appdata/wacli/store`.
+- `saarthi-mcp` mounts the wacli store read-only at `/run/wacli`.
   `SAARTHI_WACLI_STORE_PATH` selects the host source. The container socket
-  setting is `/srv/appdata/wacli/store/.send.sock`.
-- The default host source is `./data/wacli` in repository-local Compose and
-  `/srv/appdata/wacli/store` in Shed. Disabled local deployments need no
+  setting is `/run/wacli/.send.sock`.
+- The default host source is `./data/wacli` in Compose. Disabled deployments need no
   running wacli service. The mount also makes the store files readable inside
   the container, although the sender uses only the socket.
 
@@ -1336,7 +1335,7 @@ Remarks:
 
 ```bash
 docker compose logs saarthi-mcp
-curl -s https://saarthi.adhirajpandey.tech/.well-known/oauth-authorization-server
+curl -s https://saarthi.example.com/.well-known/oauth-authorization-server
 codex mcp get saarthi
 codex mcp login saarthi
 uv run google-tasks-auth --headless

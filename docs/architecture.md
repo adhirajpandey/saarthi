@@ -149,7 +149,7 @@ Deployment defaults:
 
 - Docker service: `saarthi-mcp`
 - Repository-local host URL: `http://localhost:8001/mcp`
-- Production client URL: `https://saarthi.adhirajpandey.tech/mcp`
+- Production client URL: `https://saarthi.example.com/mcp`
 - Auth: GitHub OAuth with the `read:user` scope, restricted to the configured
   GitHub user ID, or the configured static bearer token
 
@@ -283,8 +283,8 @@ GDrive backup, and Shikari runtimes.
 - Single setup path for API, MCP, and scripts
 - Console + file handlers
 - Configurable format, level, date format, and file path
-- DB and GDrive backup CLIs intentionally disable the file handler so host cron
-  can keep separate full logs without duplicating their output in `app.log`.
+- DB and GDrive backups write only to stdout and stderr. The scheduler can
+  capture each job separately without duplicating output in `app.log`.
 
 ### Notification Transports (`shared/notifications/*`)
 
@@ -302,8 +302,7 @@ caller that retries can avoid a duplicate. Geofence messages don't use this
 fallback, because they already send email alongside WhatsApp.
 
 Each WhatsApp send opens a connection to `WHATSAPP_SOCKET_PATH` and exchanges one JSON request
-and response using wacli's internal version-1 protocol. The adapter matches
-Habitat's pinned source commit `97e14efdf91a7c9de1b68845321eb6355943b5f5`.
+and response using wacli's internal version-1 protocol.
 Protocol compatibility needs verification before a wacli upgrade.
 
 The default timeout is 60 seconds, with five seconds reserved for the
@@ -326,8 +325,8 @@ personal recipient independently of the family channel.
 
 ## Runtime Paths and State
 
-Saarthi code does not own production state. Habitat stores the complete
-runtime-data tree at `/srv/appdata/saarthi` and bind-mounts it at `/app/data`.
+Compose mounts `SAARTHI_DATA_PATH` at `/app/data`. In production, choose a
+host directory outside the checkout.
 The relative `data/...` values below are application/container paths; they do
 not place production data inside the Git checkout.
 
@@ -338,7 +337,7 @@ not place production data inside the Git checkout.
 - `HEALTH_CACHE_TTL_SECONDS`: per-process health response cache TTL
 - `GEOFENCE_SUBJECT_TEMPLATE`: geofence email subject format
 - `GEOFENCE_EMAIL_TEMPLATE`: geofence email body format using `{area}` and `{event}`
-- `WHATSAPP_SOCKET_PATH`: local wacli send socket, normally `/srv/appdata/wacli/store/.send.sock`
+- `WHATSAPP_SOCKET_PATH`: local wacli send socket, normally `/run/wacli/.send.sock`
 - `GEOFENCE_WHATSAPP_ENABLED`: family WhatsApp toggle, effective only when `WHATSAPP_ENABLED` is true
 - `GEOFENCE_WHATSAPP_ENTERED_TEMPLATE`: geofence WhatsApp body for `entered` events
 - `GEOFENCE_WHATSAPP_EXITED_TEMPLATE`: geofence WhatsApp body for `exited` events

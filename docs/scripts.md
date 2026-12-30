@@ -23,8 +23,9 @@ Remarks:
 
 - Scripts load typed settings from `shared/settings.py`.
 - Logging is initialized via `shared.logging.setup_logging(...)`.
-- `backup-dbs` and `backup-gdrive` emit logs to the console only. Host cron
-  redirects their complete stdout and stderr to separate per-job log files.
+- `backup-dbs` and `backup-gdrive` emit logs to the console only. Configure your
+  scheduler to capture stdout and stderr for each job. With systemd timers,
+  check the journal for the corresponding service.
 - Other runtimes continue using the configured console and file handlers.
 - Exit code convention:
   - `0` = success
@@ -50,7 +51,7 @@ If WhatsApp refuses or doesn't confirm a message and `EMAIL_ENABLED` is
 Settings then also require that recipient and the `SMTP_*` values. After an
 ambiguous timeout the message can arrive on both channels.
 
-The cron container mounts the wacli store read-only. Host-side
+The `saarthi-cron` container mounts the wacli store read-only. Host-side
 `restore-dbs-test` uses the host socket directly and needs a user with access
 to that socket. Host configuration is described in
 [Deployment](deployment.md#manual-database-restore-verification).
@@ -167,8 +168,7 @@ Expected output:
 
 - Exit code `0` when all DB backups complete.
 - Exit code `1` when any DB backup step fails or setup fails.
-- Log output emitted to stdout/stderr; the Docker cron deployment captures it
-  in `logs/cron-backup-dbs.log` on the host.
+- Logs go to stdout and stderr.
 - The newest good dump of each database stays in `DB_DUMP_DIR`. Temporary files
   are cleaned up in teardown.
 
@@ -223,8 +223,7 @@ Expected output:
 - Exit code `0` when all folder copies succeed.
 - Exit code `1` when any folder copy fails or setup fails.
 - Aggregated command output captured for notifications.
-- Log output emitted to stdout/stderr; the Docker cron deployment captures it
-  in `logs/cron-backup-gdrive.log` on the host.
+- Logs go to stdout and stderr.
 
 Remarks:
 
@@ -301,7 +300,7 @@ System prerequisites:
 Manual invocation:
 
 ```bash
-cd /home/adhiraj/projects/saarthi
+cd /path/to/saarthi
 uv run restore-dbs-test
 ```
 
@@ -549,22 +548,16 @@ Remarks:
 
 ### Historical Migration Notes
 
-- Sessions were consolidated into the logical `data/shikari/sessions` path.
-  In Habitat containers this resolves under `/app/data`, backed by the host
-  directory `/srv/appdata/saarthi`.
-- Legacy source used during the one-time migration: `/home/adhiraj/testing/shikari/sessions`.
-- Generated artifacts use `data/shikari/outputs` inside the application. Local
-  runs use the git-ignored `data/` directory unless an external path is
-  configured; Habitat containers write to the `/srv/appdata/saarthi` bind
-  mount.
+- Sessions use `data/shikari/sessions` and generated files use `data/shikari/outputs`.
+  Compose mounts `SAARTHI_DATA_PATH` at `/app/data`.
 
 ## Run Commands
 
-- Docker deployment and cron commands are documented in `deployment.md`.
+- Docker deployment and scheduling instructions are documented in `deployment.md`.
 - `uv run backup-dbs`
 - `uv run backup-gdrive`
 - `uv run cloudflare-zones list`
-- `uv run cloudflare-dns list --zone-name adhirajpandey.tech --proxied`
+- `uv run cloudflare-dns list --zone-name example.com --proxied`
 - `uv run google-tasks-auth --headless`
 - `uv run restore-dbs-test`
 - `uv run shikari-visualize --list`

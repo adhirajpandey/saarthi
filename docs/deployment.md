@@ -2,19 +2,16 @@
 
 ## Target
 
-Raspberry Pi Linux host with:
+Use a Linux host with Docker Compose.
 
 - API in Docker Compose (`saarthi-api`)
 - MCP server in Docker Compose (`saarthi-mcp`)
-- Backups scheduled by host cron invoking Docker Compose one-shot runs
+- Backups run as one-shot Compose jobs
 - Local Shikari visualization CLI for ride dashboards (`shikari-visualize`)
 
 ## Quick Setup
 
-1. For a new local checkout, create config files. On the existing Habitat
-   deployment, retain the Shed configuration links described under
-   [Manual database restore verification](#manual-database-restore-verification).
-   Do not copy templates over those links.
+1. Create any missing configuration files. Preserve existing settings.
 
 ```bash
 cp app/config/config.example.py app/config/config.py
@@ -29,7 +26,7 @@ cp .env.example .env
   must be a positive integer.
 - To enable personal WhatsApp notifications, set `WHATSAPP_ENABLED=True`,
   configure `WHATSAPP_TARGET_PERSONAL`, and set `WHATSAPP_SOCKET_PATH` to
-  `/srv/appdata/wacli/store/.send.sock`. Keep `WHATSAPP_TIMEOUT_SECONDS=60`.
+  `/run/wacli/.send.sock`. Keep `WHATSAPP_TIMEOUT_SECONDS=60`.
   Enabled settings require a timeout greater than five seconds.
 - Set `NOTIFICATION_EMAIL_RECIPIENT` to the mailbox that gets a personal
   message when WhatsApp fails. The key must exist in `config.py`. It needs a
@@ -64,15 +61,17 @@ cp .env.example .env
   `SAARTHI_GOOGLE_TASKS_TOKEN_PATH`, `SAARTHI_RCLONE_CONFIG_PATH`,
   `SAARTHI_RCLONE_SERVICE_ACCOUNT_PATH`). Container-side targets are fixed in
   `docker-compose.yml` under `/app/data`, `/app/logs`, and `/app/secrets/...`.
-  Habitat production sets `SAARTHI_DATA_PATH=/srv/appdata/saarthi`. Keep this
+  For example, set `SAARTHI_DATA_PATH=/path/to/saarthi-data`. Keep this
   mutable state outside the replaceable Saarthi source checkout.
   Set `GOOGLE_TASKS_TOKEN_PATH` to `/app/secrets/google/google-tasks-token.json`
   so the runtime setting matches the fixed container target.
 - For enabled WhatsApp in repository-local Compose, set
-  `SAARTHI_WACLI_STORE_PATH=/srv/appdata/wacli/store` in `.env`. API, MCP, and
-  cron mount that directory read-only at `/srv/appdata/wacli/store`.
+  `SAARTHI_WACLI_STORE_PATH=/path/to/wacli/store` in `.env`. API, MCP, and
+  `saarthi-cron` mount that directory read-only at `/run/wacli`.
   Repository-local Compose defaults to `./data/wacli`, which can remain empty
-  when WhatsApp is disabled. Shed defaults to the existing production store.
+  when WhatsApp is disabled.
+  To keep an existing socket path, set `SAARTHI_WACLI_CONTAINER_DIR` to the
+  parent directory of `WHATSAPP_SOCKET_PATH` before recreating containers.
   The directory mount lets clients reconnect after wacli recreates its socket.
 - Create a GitHub OAuth App for MCP access. Set its authorization callback URL
   to `${MCP_PUBLIC_BASE_URL}/auth/callback` exactly, and use its client ID and
@@ -129,21 +128,19 @@ Detailed MCP setup is documented in `mcp.md`.
 When `WHATSAPP_ENABLED` is false, MCP starts normally without the
 `send_whatsapp_message` tool; its other configured tools remain available.
 
-4. Configure host cron:
+4. Schedule each backup separately with a scheduler such as a systemd timer.
+   Run these commands from the Compose project directory on `your-server`.
 
 ```bash
-docker compose run --rm --no-deps saarthi-cron uv run backup-dbs >> /home/adhiraj/projects/saarthi/logs/cron-backup-dbs.log 2>&1
-docker compose run --rm --no-deps saarthi-cron uv run backup-gdrive >> /home/adhiraj/projects/saarthi/logs/cron-backup-gdrive.log 2>&1
+docker compose run --rm -T --no-deps saarthi-cron uv run backup-dbs
+docker compose run --rm -T --no-deps saarthi-cron uv run backup-gdrive
 ```
 
-Add those commands to the host crontab at the desired schedule. The
-`saarthi-cron` service is under the `cron` profile and is intended for
-one-shot `docker compose run` invocations, not long-running `up`.
-Both backup CLIs are console-only: they do not write to the shared `app.log`.
-Cron captures their complete stdout and stderr in separate per-job files, so
-backup output is not duplicated across log files. Keep `uv run` in the
-container command because the project entry points are installed in its uv
-environment rather than on the container's global `PATH`.
+For systemd, use one `Type=oneshot` service per timer and set
+`WorkingDirectory=/path/to/saarthi`. Check the service journal for stdout and
+stderr. Both commands use the `saarthi-cron` service in the `cron` profile.
+Keep `uv run` so the container can find the installed commands.
+
 For services running on the Docker host itself, use `host.docker.internal`
 in `.env` connection URLs rather than `localhost`; inside a container,
 `localhost` points at the container.
@@ -151,9 +148,9 @@ in `.env` connection URLs rather than `localhost`; inside a container,
 5. Ensure the production Shikari data paths exist:
 
 ```bash
-sudo mkdir -p /srv/appdata/saarthi/shikari/sessions
-sudo mkdir -p /srv/appdata/saarthi/shikari/outputs
-sudo chown -R "$(id -un):$(id -gn)" /srv/appdata/saarthi
+sudo mkdir -p /path/to/saarthi-data/shikari/sessions
+sudo mkdir -p /path/to/saarthi-data/shikari/outputs
+sudo chown -R "$(id -un):$(id -gn)" /path/to/saarthi-data
 ```
 
 These host directories appear inside the containers as
@@ -172,17 +169,13 @@ sign-in, copy the final `http://127.0.0.1:1/...` redirect URL from the browser
 address bar, and paste it back into the terminal prompt.
 
 For repository-local Compose, set `SAARTHI_GOOGLE_TASKS_TOKEN_PATH` to the host
-token file. The Habitat Shed deployment instead mounts the writable
-`/srv/appdata/saarthi/credentials/google/` directory. In both cases, set
+token file. Set
 `GOOGLE_TASKS_TOKEN_PATH=/app/secrets/google/google-tasks-token.json`.
 
-## Connect Habitat's wacli service
+## Connect wacli
 
-Use the existing paired secondary account in the wacli deployment folder.
-Follow the runbook there for pairing and session recovery.
-
-Keep wacli pinned to commit `97e14efdf91a7c9de1b68845321eb6355943b5f5`.
-Saarthi uses its internal version-1 socket protocol. Retain `--send-spacing 1s`
+Pair wacli before enabling WhatsApp. Saarthi uses version 1 of the wacli
+socket protocol. Keep `--send-spacing 1s`
 in the sync command so queued requests respect their send deadlines.
 
 Apply wacli configuration from the wacli deployment folder:
@@ -199,7 +192,7 @@ docker compose --profile cron build saarthi-api saarthi-cron
 docker compose up -d --no-build saarthi-api saarthi-mcp
 ```
 
-After changing notification flags or recipients, restart API and MCP. Cron
+After changing notification flags or recipients, restart API and MCP. The backup service
 loads the current configuration on its next one-shot invocation.
 
 ```bash
@@ -211,8 +204,8 @@ Use a separately authorized personal message to verify sending. Keep family
 WhatsApp disabled during verification. Check the personal chat before
 repeating an unconfirmed send because a timeout can occur after acceptance.
 
-To disable WhatsApp, set `WHATSAPP_ENABLED=False` in Shed's Saarthi
-`config.py`, then restart API and MCP with the command above. The MCP send
+To disable WhatsApp, set `WHATSAPP_ENABLED=False` in
+`app/config/config.py`, then restart API and MCP with the command above. The MCP send
 tool disappears, and subsequent script runs skip WhatsApp notifications.
 Retain email for geofence notifications. The email fallback for personal
 messages is off too, because nothing is sent.
@@ -224,15 +217,15 @@ and sync is running. The wacli store is outside the existing backups.
 
 ```bash
 curl -s http://localhost:8000/health
-curl -s https://saarthi.adhirajpandey.tech/.well-known/oauth-authorization-server
+curl -s https://saarthi.example.com/.well-known/oauth-authorization-server
 docker compose logs saarthi-api
 docker compose logs saarthi-mcp
 codex mcp get saarthi
 codex mcp login saarthi
-docker compose run --rm --no-deps saarthi-cron uv run backup-dbs
-docker compose run --rm --no-deps saarthi-cron uv run backup-gdrive
+docker compose run --rm -T --no-deps saarthi-cron uv run backup-dbs
+docker compose run --rm -T --no-deps saarthi-cron uv run backup-gdrive
 uv run cloudflare-zones list
-uv run cloudflare-dns list --zone-name adhirajpandey.tech --proxied
+uv run cloudflare-dns list --zone-name example.com --proxied
 uv run google-tasks-auth --headless
 uv run shikari-visualize --list
 ```
@@ -278,12 +271,12 @@ docker compose restart saarthi-api
 docker compose restart saarthi-mcp
 
 # Manual backup runs
-docker compose run --rm --no-deps saarthi-cron uv run backup-dbs
-docker compose run --rm --no-deps saarthi-cron uv run backup-gdrive
+docker compose run --rm -T --no-deps saarthi-cron uv run backup-dbs
+docker compose run --rm -T --no-deps saarthi-cron uv run backup-gdrive
 
 # Manual Cloudflare reads
 uv run cloudflare-zones list
-uv run cloudflare-dns list --zone-name adhirajpandey.tech --proxied
+uv run cloudflare-dns list --zone-name example.com --proxied
 
 # Google Tasks auth bootstrap
 uv run google-tasks-auth --headless
@@ -300,24 +293,16 @@ that the latest S3 backups can be restored—for example after changing backup
 settings or during a periodic disaster-recovery check:
 
 ```bash
-cd /home/adhiraj/projects/saarthi
+cd /path/to/saarthi
 uv run restore-dbs-test
 ```
 
-This is intentionally a host-only, manually initiated operation. Do not add it
-to host cron and do not run it through `saarthi-cron`. The script uses the
-host's Docker CLI to start and remove disposable PostgreSQL containers; the ops
-container intentionally has no Docker socket mount.
+Run this check manually on the host. The script needs the Docker CLI to
+manage disposable PostgreSQL containers. `saarthi-cron` has no Docker socket.
 
-On the deployment host, link the git-ignored `app/config/config.py` to the
-deployment's `config.py`, and link `.env` to the env file the nightly jobs use.
-Preserve these links so manual restore checks use the same notification settings
-as the containers. On another host, create local config files and supply that
-host's connection values.
-
-Run as `adhiraj` on black-box to access the owner-only wacli socket directly.
-`WHATSAPP_SOCKET_PATH` has the same absolute value on the host and in the
-containers. Preserve the store's private permissions.
+Configure `app/config/config.py` and `.env` for the host. If WhatsApp is enabled,
+set `WHATSAPP_SOCKET_PATH` to the host socket and run as its owner. Keep the
+store private.
 
 Before running, confirm that the repository dependencies and runtime
 configuration are current, the host user can run Docker, the configured
