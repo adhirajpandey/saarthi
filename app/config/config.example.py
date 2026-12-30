@@ -31,7 +31,7 @@ NOTIFICATION_FLAGS = {
 }
 
 WHATSAPP_CONFIG = {
-    "WHATSAPP_SOCKET_PATH": "/srv/appdata/wacli/store/.send.sock",
+    "WHATSAPP_SOCKET_PATH": "/run/wacli/.send.sock",
     "WHATSAPP_TARGET_FAMILY": None,
     "WHATSAPP_TARGET_PERSONAL": None,
     "WHATSAPP_TIMEOUT_SECONDS": 60,
